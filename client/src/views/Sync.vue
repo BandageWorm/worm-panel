@@ -43,6 +43,25 @@
             <span class="value">{{ formatTime(info.connectedAt) }}</span>
           </div>
         </div>
+        <el-alert
+          v-if="info.lastStatus === 'fail' && info.lastError"
+          class="status-alert"
+          type="error"
+          :closable="false"
+          show-icon
+          :title="`最近一次备份失败（${formatTime(info.lastErrorAt)}）`"
+          :description="info.lastError"
+        />
+        <div v-if="info.needsReauth" class="reauth-hint">
+          <p class="reauth-title">重新授权阿里云盘：</p>
+          <div class="cmd-wrapper">
+            <code class="cmd-line">aliyundrive-webdav qr login</code>
+            <el-button text size="small" @click="copyCmd('aliyundrive-webdav qr login')">
+              <el-icon><CopyDocument /></el-icon>
+            </el-button>
+          </div>
+          <p class="step-hint">手机阿里云盘 App 扫码后执行 <code>systemctl restart aliyundrive-webdav</code>，再点「立即备份」验证</p>
+        </div>
         <div class="status-actions">
           <el-button type="primary" :loading="backingUp" @click="handleBackup" icon="Upload">
             立即备份
@@ -206,7 +225,9 @@
           </el-table-column>
           <el-table-column label="错误信息" min-width="200">
             <template #default="{ row }">
-              <span class="error-text" v-if="row.error">{{ row.error }}</span>
+              <el-tooltip v-if="row.error" :content="row.detail || row.error" placement="top" :show-after="300">
+                <span class="error-text">{{ row.error }}</span>
+              </el-tooltip>
               <span v-else>--</span>
             </template>
           </el-table-column>
@@ -271,7 +292,7 @@
                     <el-icon><CopyDocument /></el-icon>
                   </el-button>
                 </div>
-                <p class="step-hint">扫码后 token 会自动保存到本地</p>
+                <p class="step-hint">扫码后 token 会自动保存到本地；若是续期，扫码后记得 <code>systemctl restart aliyundrive-webdav</code></p>
               </template>
             </el-step>
             <el-step title="启动 WebDAV 服务">
@@ -661,6 +682,22 @@ onMounted(() => {
   font-family: monospace;
   font-size: 13px;
   word-break: break-all;
+}
+.status-alert {
+  margin-bottom: 16px;
+}
+.reauth-hint {
+  margin-bottom: 16px;
+}
+.reauth-title {
+  font-size: 13px;
+  color: #606266;
+  margin: 0 0 4px;
+}
+.reauth-hint .step-hint code {
+  background: #f4f4f5;
+  padding: 1px 4px;
+  border-radius: 3px;
 }
 .status-actions {
   display: flex;

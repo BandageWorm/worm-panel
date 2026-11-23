@@ -9,7 +9,10 @@ const NOTES_DIR = path.join(DATA_DIR, 'notes');
 const DRIVE_DIR = path.join(DATA_DIR, 'drive');
 const HISTORY_PATH = path.join(DATA_DIR, 'sync-history.json');
 const REMOTE_ROOT = 'syncremote:worm-panel-backup';
-const MAX_HISTORY = 20;
+// 每天最多写 4 条（笔记备份 + 备份盘同步，各两次），保留 200 条约等于 50 天
+const MAX_HISTORY = 200;
+// aliyundrive-webdav 的 refresh_token 失效后的统一提示
+const AUTH_HINT = '云盘授权已失效（aliyundrive-webdav refresh_token 过期）：请在服务器执行 aliyundrive-webdav qr login 重新扫码，再 systemctl restart aliyundrive-webdav';
 
 let syncInProgress = false;
 
@@ -62,11 +65,43 @@ function addHistoryRecord(record) {
   return history;
 }
 
+/**
+ * 把 0.0.0.0 / [::] 之类的监听地址归一化成回环地址。
+ * WebDAV 代理通常监听 0.0.0.0:PORT，直接拿来做客户端地址语义不对，
+ * 某些环境下（IPv6 优先、容器网络）还会连不上。
+ */
+function normalizeWebdavUrl(url) {
+  if (!url) return url;
+  return String(url)
+    .trim()
+    .replace(/^(https?:\/\/)0\.0\.0\.0(?=[:/]|$)/i, '$1127.0.0.1')
+    .replace(/^(https?:\/\/)\[::\](?=[:/]|$)/i, '$1127.0.0.1')
+    .replace(/\/+$/, '');
+}
+
+/**
+ * 把 rclone 的原始报错翻译成可操作的中文提示。
+ * 阿里云盘 refresh_token 过期时 aliyundrive-webdav 会返回 500 / 401，
+ * 原始信息只有 "read metadata failed: 500 Internal Server Error"，看不出原因。
+ */
+function friendlyError(raw) {
+  const msg = String(raw || '').trim();
+  if (!msg) return 'rclone 执行失败';
+  if (/RefreshTokenExpired|expired refresh_token|401 Unauthorized/i.test(msg)) return AUTH_HINT;
+  if (/500 Internal Server Error/i.test(msg)) {
+    return AUTH_HINT + '（WebDAV 返回 500，若已重新授权请检查 systemctl status aliyundrive-webdav）';
+  }
+  if (/Failed to create file system/i.test(msg) && /connection refused|dial tcp/i.test(msg)) {
+    return '无法连接 WebDAV 服务，请确认 aliyundrive-webdav 已启动（systemctl status aliyundrive-webdav）';
+  }
+  return msg;
+}
+
 function buildRcloneEnv(cfg) {
   return {
     ...process.env,
     RCLONE_CONFIG_SYNCREMOTE_TYPE: 'webdav',
-    RCLONE_CONFIG_SYNCREMOTE_URL: cfg.webdavUrl || '',
+    RCLONE_CONFIG_SYNCREMOTE_URL: normalizeWebdavUrl(cfg.webdavUrl) || '',
     RCLONE_CONFIG_SYNCREMOTE_VENDOR: 'other',
     RCLONE_CONFIG_SYNCREMOTE_USER: cfg.webdavUser || '',
     RCLONE_CONFIG_SYNCREMOTE_PASS: cfg.webdavPass || '',
@@ -135,11 +170,14 @@ async function completeAuth(webdavConfig) {
     throw new Error('WebDAV 地址和密码不能为空');
   }
 
+  // 0.0.0.0 / [::] 统一改回环地址后再保存
+  const normalizedUrl = normalizeWebdavUrl(url);
+
   // 加密密码
   const obscured = await obscurePassword(password);
 
   const testCfg = {
-    webdavUrl: url,
+    webdavUrl: normalizedUrl,
     webdavUser: user || '',
     webdavPass: obscured
   };
@@ -148,12 +186,12 @@ async function completeAuth(webdavConfig) {
   try {
     await webdavExec(['lsf', 'syncremote:'], testCfg);
   } catch (e) {
-    throw new Error('WebDAV 连接失败: ' + e.message);
+    throw new Error('WebDAV 连接失败: ' + friendlyError(e.message));
   }
 
   saveCfg({
     provider: 'webdav',
-    webdavUrl: url,
+    webdavUrl: normalizedUrl,
     webdavUser: user || '',
     webdavPass: obscured,
     connectedAt: new Date().toISOString()
@@ -209,6 +247,7 @@ async function backup() {
   let files = 0;
   let size = 0;
   let errMsg = null;
+  let errRaw = null;
 
   try {
     const remotePath = 'syncremote:worm-panel-backup/notes';
@@ -227,13 +266,14 @@ async function backup() {
     }
   } catch (e) {
     status = 'fail';
-    errMsg = e.message;
+    errRaw = e.message;
+    errMsg = friendlyError(e.message);
     logger.error('Sync', '备份失败', e);
   } finally {
     syncInProgress = false;
   }
 
-  const record = { time: startTime.toISOString(), status, files, size, error: errMsg };
+  const record = { time: startTime.toISOString(), status, files, size, error: errMsg, detail: errRaw || undefined };
   addHistoryRecord(record);
   const updatedCfg = getCfg();
   const s = updatedCfg.sync || {};
@@ -272,6 +312,11 @@ async function getStatus() {
   const installed = await checkInstall();
   const webdavInstalled = await checkWebdavProxy();
 
+  // 最近一次失败原因（供前端提示，避免用户翻历史表才知道为什么失败）
+  // 只在「最新一条记录就是失败」时返回，避免恢复成功后仍显示旧错误
+  const latest = readHistory()[0] || null;
+  const lastFail = latest && latest.error ? latest : null;
+
   const result = {
     installed: installed.installed,
     rcloneVersion: installed.version,
@@ -282,6 +327,10 @@ async function getStatus() {
     webdavUser: sync.webdavUser || null,
     lastSync: sync.lastSync || null,
     lastStatus: sync.lastStatus || null,
+    lastError: lastFail ? lastFail.error : null,
+    lastErrorAt: lastFail ? lastFail.time : null,
+    // 授权过期类错误需要用户重新扫码，前端据此给出操作指引
+    needsReauth: lastFail ? /重新扫码|qr login/.test(String(lastFail.error)) : false,
     connectedAt: sync.connectedAt || null,
     // 供前端展示上传大小提示
     uploadMaxSize: config.getSettings(cfg).uploadMaxSize,
@@ -334,6 +383,7 @@ async function syncDrive() {
   const startTime = new Date();
   let status = 'ok';
   let errMsg = null;
+  let errRaw = null;
 
   try {
     const remotePath = 'syncremote:worm-panel-backup/drive';
@@ -342,14 +392,15 @@ async function syncDrive() {
     logger.info('Drive', '备份盘同步完成');
   } catch (e) {
     status = 'fail';
-    errMsg = e.message;
+    errRaw = e.message;
+    errMsg = friendlyError(e.message);
     logger.error('Drive', '同步失败', e);
   } finally {
     driveSyncInProgress = false;
   }
 
   // Record history
-  const record = { time: startTime.toISOString(), status, files, size, error: errMsg, source: 'drive' };
+  const record = { time: startTime.toISOString(), status, files, size, error: errMsg, detail: errRaw || undefined, source: 'drive' };
   addHistoryRecord(record);
   const updatedCfg = getCfg();
   const s = updatedCfg.sync || {};
