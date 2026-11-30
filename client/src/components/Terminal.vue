@@ -24,6 +24,7 @@ import { Terminal } from 'xterm'
 import { FitAddon } from 'xterm-addon-fit'
 import { Monitor, ArrowDown, ArrowUp } from '@element-plus/icons-vue'
 
+import { get } from '../api'
 import 'xterm/css/xterm.css'
 
 const terminalRef = ref(null)
@@ -35,10 +36,10 @@ let fitAddon = null
 let ws = null
 let reconnectTimer = null
 
-function getWsUrl() {
-  const token = localStorage.getItem('token')
+async function getWsUrl() {
+  const { ticket } = await get('/terminal/ticket')
   const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
-  return `${protocol}//${window.location.host}/api/terminal?token=${token}`
+  return `${protocol}//${window.location.host}/api/terminal?token=${encodeURIComponent(ticket)}`
 }
 
 function sendResize() {
@@ -52,10 +53,16 @@ function sendResize() {
   } catch {}
 }
 
-function connect() {
-  if (ws && ws.readyState === WebSocket.OPEN) return
+let connecting = false
+let disposed = false
+async function connect() {
+  if (disposed || connecting || (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING))) return
+  connecting = true
   try {
-    ws = new WebSocket(getWsUrl())
+    const url = await getWsUrl()
+    // 取票据期间页面可能已卸载，此时不能再建立连接
+    if (disposed) return
+    ws = new WebSocket(url)
     ws.onopen = () => {
       connected.value = true
       sendResize()
@@ -82,11 +89,13 @@ function connect() {
   } catch {
     connected.value = false
     scheduleReconnect()
+  } finally {
+    connecting = false
   }
 }
 
 function scheduleReconnect() {
-  if (reconnectTimer) return
+  if (disposed || reconnectTimer) return
   reconnectTimer = setTimeout(() => {
     reconnectTimer = null
     if (!connected.value) connect()
@@ -134,6 +143,7 @@ onMounted(() => {
 })
 
 onUnmounted(() => {
+  disposed = true
   if (reconnectTimer) clearTimeout(reconnectTimer)
   if (ws) {
     ws.onclose = null

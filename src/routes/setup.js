@@ -3,6 +3,7 @@ const { hashPassword } = require('../utils/crypto');
 const config = require('../services/config');
 const { validateSetupToken, clearSetupToken } = require('../services/setup');
 const logger = require('../utils/logger');
+const nginx = require('../services/nginx');
 
 const router = Router();
 
@@ -26,6 +27,17 @@ router.post('/setup', async (req, res) => {
 
     if (!validateSetupToken(token)) {
       return res.status(403).json({ error: '设置 Token 无效' });
+    }
+
+    // 域名会写进 nginx 配置，先校验
+    if (domain) {
+      try { nginx.validateDomain(domain); } catch (e) { return res.status(400).json({ error: e.message }); }
+    }
+    if (port !== undefined && port !== '' && port !== null) {
+      const p = parseInt(port, 10);
+      if (isNaN(p) || p < 1024 || p > 65535) {
+        return res.status(400).json({ error: '端口必须在 1024-65535 之间' });
+      }
     }
 
     const cfg = config.load();

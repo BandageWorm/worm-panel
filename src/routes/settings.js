@@ -106,6 +106,9 @@ router.put('/', async (req, res) => {
 
     // 更新域名
     if (domain !== undefined) {
+      if (domain) {
+        try { nginx.validateDomain(domain); } catch (e) { return res.status(400).json({ error: e.message }); }
+      }
       cfg.domain = domain || null;
       changes.push('domain');
     }
@@ -116,6 +119,7 @@ router.put('/', async (req, res) => {
         return res.status(400).json({ error: '密码至少 6 位' });
       }
       cfg.passwordHash = await hashPassword(password);
+      cfg.tokensValidAfter = Math.floor(Date.now() / 1000) * 1000;
       changes.push('password');
     }
 
@@ -135,6 +139,8 @@ router.put('/', async (req, res) => {
     if (cfg.mode === 'proxy' && cfg.domain) {
       try {
         nginx.writeSelfConfig();
+        const reloaded = await nginx.reloadIfValid();
+        if (!reloaded.success) logger.warn('Settings', `nginx 重载失败: ${reloaded.message}`);
         changes.push('nginx-config');
       } catch (e) {
         logger.warn('Settings', `写入 nginx 配置失败: ${e.message}`);
@@ -145,6 +151,8 @@ router.put('/', async (req, res) => {
     if (cfg.mode === 'standalone' && oldMode === 'proxy') {
       try {
         nginx.writeSelfConfig();
+        const reloaded = await nginx.reloadIfValid();
+        if (!reloaded.success) logger.warn('Settings', `nginx 重载失败: ${reloaded.message}`);
         changes.push('nginx-config-removed');
       } catch (e) {
         logger.warn('Settings', `清理 nginx 配置失败: ${e.message}`);
@@ -192,6 +200,7 @@ router.put('/password', async (req, res) => {
     }
     const cfg = config.load();
     cfg.passwordHash = await hashPassword(password);
+    cfg.tokensValidAfter = Math.floor(Date.now() / 1000) * 1000;
     config.save(cfg);
     res.json({ success: true, message: '密码已修改' });
   } catch (err) {

@@ -49,17 +49,18 @@ function generateId() {
 // 读取 crontab 内容
 async function readCrontab() {
   try {
-    const { stdout } = await execAsync('crontab -l 2>/dev/null', {
+    const { stdout } = await execFileAsync('crontab', ['-l'], {
       encoding: 'utf8',
       timeout: 10000
     });
     return stdout;
   } catch (e) {
-    // crontab -l 在无 crontab 时返回非零
-    if (e.stderr && e.stderr.includes('no crontab')) {
+    // 只有「当前用户没有 crontab」才视为空；其他错误（超时、命令缺失等）必须抛出，
+    // 否则后续写入会拿空内容覆盖整份 crontab
+    if (/no crontab/i.test(String(e.stderr || ''))) {
       return '';
     }
-    return '';
+    throw new Error('读取 crontab 失败: ' + (e.stderr || e.message || '').toString().trim());
   }
 }
 
@@ -93,6 +94,20 @@ async function writeCrontab(content) {
   }
 }
 
+// cron 中未转义的 % 表示换行，写入时需转义为 \%；展示与手动执行时还原
+function escapePercent(cmd) {
+  return cmd.replace(/(?<!\\)%/g, '\\%');
+}
+
+function unescapePercent(cmd) {
+  return cmd.replace(/\\%/g, '%');
+}
+
+// 换行会破坏 crontab 的「标识行 + cron 行」结构
+function assertSingleLine(label, value) {
+  if (/[\r\n]/.test(value)) throw new Error(`${label}不能包含换行`);
+}
+
 // 解析 crontab 内容为任务列表
 function parseCrontab(content) {
   const lines = content.split('\n');
@@ -124,7 +139,7 @@ function parseCrontab(content) {
             id,
             name,
             schedule: parsed.schedule,
-            command: parsed.command,
+            command: unescapePercent(parsed.command),
             enabled,
             managed: true
           });
@@ -138,7 +153,7 @@ function parseCrontab(content) {
           id: null,
           name: '',
           schedule: parsed.schedule,
-          command: parsed.command,
+          command: unescapePercent(parsed.command),
           enabled: true,
           managed: false
         });
@@ -152,6 +167,10 @@ function parseCrontab(content) {
 
 // 解析单行 cron 表达式
 function parseCronLine(line) {
+  // @reboot / @daily 等特殊写法只有一个时间字段
+  const special = line.match(/^(@\w+)\s+(.+)$/);
+  if (special) return { schedule: special[1], command: special[2] };
+
   // cron 格式: min hour day month weekday command
   const match = line.match(/^(\S+\s+\S+\s+\S+\s+\S+\s+\S+)\s+(.+)$/);
   if (!match) return null;
@@ -169,6 +188,9 @@ async function createJob({ name, schedule, command }) {
   if (!name || !name.trim()) throw new Error('任务名称不能为空');
   if (!schedule || !schedule.trim()) throw new Error('执行周期不能为空');
   if (!command || !command.trim()) throw new Error('命令不能为空');
+  assertSingleLine('任务名称', name);
+  assertSingleLine('执行周期', schedule);
+  assertSingleLine('命令', command);
 
   const resolve = await acquireLock();
   try {
@@ -181,7 +203,7 @@ async function createJob({ name, schedule, command }) {
     }
 
     const id = generateId();
-    const newLines = `${WORM_PREFIX}${id}:${name.trim()}\n${schedule.trim()} ${command.trim()}`;
+    const newLines = `${WORM_PREFIX}${id}:${name.trim()}\n${schedule.trim()} ${escapePercent(command.trim())}`;
 
     const newContent = content.trimEnd() + (content.trim() ? '\n' : '') + newLines + '\n';
     await writeCrontab(newContent);
@@ -196,6 +218,13 @@ async function createJob({ name, schedule, command }) {
 // 编辑任务
 async function updateJob(id, { name, schedule, command, enabled }) {
   if (!id) throw new Error('任务 ID 不能为空');
+  // undefined / null 表示该字段不修改；传了字符串就必须是单行且非空，
+  // 否则会写出「周期后面没有命令」这类结构损坏的 cron 行
+  for (const [label, v] of [['任务名称', name], ['执行周期', schedule], ['命令', command]]) {
+    if (typeof v !== 'string') continue;
+    assertSingleLine(label, v);
+    if (!v.trim()) throw new Error(`${label}不能为空`);
+  }
 
   const resolve = await acquireLock();
   try {
@@ -225,7 +254,7 @@ async function updateJob(id, { name, schedule, command, enabled }) {
         // 更新字段
         const newName = name !== undefined ? name.trim() : oldName;
         const newSchedule = schedule !== undefined ? schedule.trim() : parsed.schedule;
-        const newCommand = command !== undefined ? command.trim() : parsed.command;
+        const newCommand = command !== undefined ? escapePercent(command.trim()) : parsed.command;
         const newEnabled = enabled !== undefined ? enabled : wasEnabled;
 
         // 检查名称重复（如果改了名）
@@ -360,6 +389,7 @@ function timedOutReason(result) {
 
 // 获取执行历史
 function getHistory(id) {
+  if (typeof id !== 'string' || !/^[\w-]+$/.test(id)) return [];
   ensureHistoryDir();
   const histFile = path.join(HISTORY_DIR, `${id}.jsonl`);
   if (!fs.existsSync(histFile)) return [];

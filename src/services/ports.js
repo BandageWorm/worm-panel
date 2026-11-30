@@ -132,8 +132,9 @@ function expandUfwPorts(to) {
   for (const part of String(to || '').split(',')) {
     const text = part.trim();
     if (!text) continue;
-    if (text.includes('-')) {
-      const [a, b] = text.split('-').map(v => safeInt(v));
+    if (text.includes('-') || /^\d+:\d+/.test(text)) {
+      // ufw 范围写法为 "起:止"，兼容 "起-止"；去掉可能的 "/tcp" 后缀
+      const [a, b] = text.replace(/\/\w+$/, '').split(/[-:]/).map(v => safeInt(v));
       if (a && b) {
         for (let p = a; p <= b && p - a < 1000; p++) ports.push(p);
       }

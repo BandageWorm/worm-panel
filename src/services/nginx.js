@@ -27,6 +27,21 @@ function validateSiteName(name) {
   }
 }
 
+// 域名/端口会被直接拼进 nginx 配置，必须严格校验，防止注入额外指令
+function validateDomain(domain) {
+  if (!domain || typeof domain !== 'string' || !/^[a-zA-Z0-9*]([a-zA-Z0-9.*-]*[a-zA-Z0-9])?$/.test(domain)) {
+    throw new Error('域名格式不合法');
+  }
+}
+
+function validatePort(port) {
+  const n = Number(port);
+  if (!Number.isInteger(n) || n < 1 || n > 65535) {
+    throw new Error('目标端口必须是 1-65535 之间的整数');
+  }
+  return n;
+}
+
 // 异步执行 nginx 命令，自动 sudo 重试
 async function nginxExec(args) {
   try {
@@ -117,12 +132,55 @@ function listSites() {
       serverName,
       listen,
       proxyPass,
-      isSelfManaged: file === 'panel.conf' || file === 'default.conf',
+      isSelfManaged: isPanelSite(file),
       updatedAt: stat.mtime.toISOString()
     });
   }
 
   return sites.sort((a, b) => a.name.localeCompare(b.name));
+}
+
+// 面板自身的反代配置：panel.conf / default.conf，以及代理模式下面板域名对应的 <domain>.conf
+function isPanelSite(file) {
+  if (file === 'panel.conf' || file === 'default.conf') return true;
+  try {
+    const cfg = config.load();
+    return cfg.mode === 'proxy' && !!cfg.domain && file === `${cfg.domain}.conf`;
+  } catch {
+    return false;
+  }
+}
+
+// 写入站点配置：备份旧文件 → 写入 → nginx -t → reload。
+// 校验失败时恢复原内容（原先不存在则删除），避免坏配置拖垮后续所有 reload。
+async function writeSiteConfig(filePath, text) {
+  ensureBackupDir();
+  const existed = fs.existsSync(filePath);
+  const original = existed ? fs.readFileSync(filePath, 'utf8') : null;
+  if (existed) {
+    fs.copyFileSync(filePath, path.join(BACKUP_DIR, `${path.basename(filePath)}.${formatTimestamp()}.bak`));
+    cleanupOldBackups();
+  }
+
+  fs.writeFileSync(filePath, text, 'utf8');
+  const result = await validate();
+  if (!result.valid) {
+    if (existed) fs.writeFileSync(filePath, original, 'utf8');
+    else fs.unlinkSync(filePath);
+    throw new Error('Nginx 配置校验失败: ' + result.message);
+  }
+
+  const reloaded = await reload();
+  if (!reloaded.success) {
+    throw new Error('配置已写入，但 Nginx 重载失败: ' + reloaded.message);
+  }
+}
+
+// 校验通过才 reload，用于面板自身配置变更后
+async function reloadIfValid() {
+  const result = await validate();
+  if (!result.valid) return { success: false, message: result.message };
+  return reload();
 }
 
 function getSite(name) {
@@ -136,6 +194,8 @@ function getSite(name) {
 }
 
 async function createSite({ domain, targetPort, ssl, sslRedirect, certPath, keyPath }) {
+  validateDomain(domain);
+  targetPort = validatePort(targetPort);
   const sitesPath = getSitesPath();
   const fileName = domain.replace(/[^a-zA-Z0-9.-]/g, '') + '.conf';
   const filePath = path.join(sitesPath, fileName);
@@ -200,24 +260,7 @@ ${httpBlock}
 `;
   }
 
-  // Backup existing config if any
-  ensureBackupDir();
-  if (fs.existsSync(filePath)) {
-    const backupName = `${fileName}.${formatTimestamp()}.bak`;
-    fs.copyFileSync(filePath, path.join(BACKUP_DIR, backupName));
-    cleanupOldBackups();
-  }
-
-  // Write and validate
-  fs.writeFileSync(filePath, configText, 'utf8');
-  try {
-    await nginxExec(['-t']);
-  } catch (e) {
-    fs.unlinkSync(filePath);
-    throw new Error((e.stderr || e.stdout || '').trim() || 'nginx 配置校验失败');
-  }
-
-  await reload();
+  await writeSiteConfig(filePath, configText);
   return { fileName, configText };
 }
 
@@ -258,7 +301,7 @@ async function updateSite(name, content) {
 
 async function deleteSite(name) {
   validateSiteName(name);
-  if (name === 'panel.conf' || name === 'default.conf') {
+  if (isPanelSite(name)) {
     throw new Error('面板自身配置不可删除');
   }
 
@@ -503,7 +546,8 @@ function formatTimestamp() {
 
 module.exports = {
   getStatus, listSites, getSite, createSite, updateSite, deleteSite,
-  validate, reload, writeSelfConfig, writeDefaultConfig,
+  validate, reload, reloadIfValid, writeSelfConfig, writeDefaultConfig,
+  writeSiteConfig, getSitesPath, validateDomain, validatePort,
   applyClientMaxBodySize,
   listBackups, getBackup
 };

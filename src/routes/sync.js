@@ -1,5 +1,6 @@
 const { Router } = require('express');
 const sync = require('../services/sync');
+const autosync = require('../services/autosync');
 const logger = require('../utils/logger');
 
 const router = Router();
@@ -33,6 +34,7 @@ router.post('/auth-complete', async (req, res) => {
       return res.status(400).json({ error: 'WebDAV 地址和密码不能为空' });
     }
     const result = await sync.completeAuth({ url, user, password });
+    autosync.start(); // 连接成功后立即按设置的周期排期
     res.json(result);
   } catch (e) {
     res.status(400).json({ error: e.message });
@@ -42,6 +44,7 @@ router.post('/auth-complete', async (req, res) => {
 // POST /api/sync/disconnect — 断开连接
 router.post('/disconnect', (req, res) => {
   sync.disconnect();
+  autosync.start(); // 未连接时会自动停止定时器
   res.json({ success: true });
 });
 

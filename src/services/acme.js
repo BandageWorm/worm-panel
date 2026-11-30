@@ -246,9 +246,7 @@ function getCertInfo(domain) {
 
 async function applyToNginx(domain, targetPort) {
   validateDomain(domain);
-
-  const sites = nginx.listSites();
-  const site = sites.find(s => s.serverName === domain);
+  targetPort = nginx.validatePort(targetPort);
 
   // Verify cert exists
   const cert = getCertInfo(domain);
@@ -293,7 +291,7 @@ server {
 }
 `;
 
-  const sitesPath = '/etc/nginx/sites-enabled';
+  const sitesPath = nginx.getSitesPath();
   if (!fs.existsSync(sitesPath)) {
     fs.mkdirSync(sitesPath, { recursive: true });
   }
@@ -301,15 +299,8 @@ server {
   const fileName = `${domain}.conf`;
   const filePath = path.join(sitesPath, fileName);
 
-  fs.writeFileSync(filePath, sslConfig, 'utf8');
-
-  // Validate and reload
-  const validateResult = await nginx.validate();
-  if (!validateResult.valid) {
-    throw new Error('Nginx 配置校验失败: ' + validateResult.message);
-  }
-
-  await nginx.reload();
+  // 自动备份、校验失败回滚、重载失败报错
+  await nginx.writeSiteConfig(filePath, sslConfig);
   return { fileName, message: `SSL 配置已应用到 ${domain}` };
 }
 

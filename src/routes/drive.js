@@ -63,9 +63,12 @@ function getUpload() {
 
 function resolveSafePath(userPath) {
   const normalized = path.normalize(userPath || '/').replace(/\\/g, '/');
-  const safe = path.resolve(DRIVE_DIR, normalized.startsWith('/') ? '.' + normalized : normalized);
-  if (!safe.startsWith(DRIVE_DIR)) return null;
-  return safe;
+  try {
+    // assertInside 带分隔符比较，避免 data/drive-x 这类同前缀目录越界
+    return assertInside(DRIVE_DIR, path.resolve(DRIVE_DIR, normalized.startsWith('/') ? '.' + normalized : normalized));
+  } catch {
+    return null;
+  }
 }
 
 function toEntry(name, fullPath) {
@@ -187,7 +190,7 @@ router.get('/download', (req, res) => {
     if (stat.isDirectory()) return res.status(400).json({ error: '不支持下载文件夹' });
 
     // res.download 内部走 sendFile，支持 Range 断点续传与 Content-Disposition
-    res.download(target, path.basename(target), (err) => {
+    res.download(target, path.basename(target), { dotfiles: 'allow' }, (err) => {
       if (!err) return;
       if (res.headersSent) {
         logger.warn('Drive', '下载中断: ' + err.message);
@@ -211,6 +214,7 @@ router.delete('/', async (req, res) => {
 
     const target = resolveSafePath(relPath);
     if (!target) return res.status(400).json({ error: 'Invalid path' });
+    if (target === DRIVE_DIR) return res.status(400).json({ error: '不能删除备份盘根目录' });
     if (!fs.existsSync(target)) return res.status(404).json({ error: '文件或目录不存在' });
 
     const stat = fs.statSync(target);
@@ -244,6 +248,7 @@ router.put('/rename', async (req, res) => {
 
     const target = resolveSafePath(relPath);
     if (!target) return res.status(400).json({ error: 'Invalid path' });
+    if (target === DRIVE_DIR) return res.status(400).json({ error: '不能重命名备份盘根目录' });
     if (!fs.existsSync(target)) return res.status(404).json({ error: '文件或目录不存在' });
 
     const parentDir = path.dirname(target);

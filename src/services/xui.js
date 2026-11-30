@@ -1,17 +1,23 @@
 const fs = require('fs');
 const path = require('path');
 const os = require('os');
-const { execSync } = require('child_process');
+const { exec: execCb } = require('child_process');
+const { promisify } = require('util');
+
+const execP = promisify(execCb);
 const config = require('./config');
 const acme = require('./acme');
+const nginx = require('./nginx');
 
 const XUI_PATHS = ['/opt/3x-ui/', '/usr/local/x-ui/'];
 const XUI_CONFIG_NAMES = ['config.json', 'x-ui.json'];
 const XUI_SERVICE = 'x-ui';
 
-function exec(cmd) {
+// 异步执行：同步 execSync 最长会阻塞事件循环 10 秒
+async function exec(cmd, timeout = 10000) {
   try {
-    return execSync(cmd, { encoding: 'utf8', timeout: 10000, stdio: ['pipe', 'pipe', 'pipe'] });
+    const { stdout } = await execP(cmd, { encoding: 'utf8', timeout });
+    return stdout;
   } catch (e) {
     return e.stdout || e.stderr || '';
   }
@@ -24,12 +30,12 @@ function detectInstallPath() {
   return null;
 }
 
-function getServiceStatus() {
-  const out = exec(`systemctl is-active ${XUI_SERVICE} 2>&1`);
+async function getServiceStatus() {
+  const out = await exec(`systemctl is-active ${XUI_SERVICE} 2>&1`);
   return out.trim() === 'active';
 }
 
-function getVersion(installPath) {
+async function getVersion(installPath) {
   if (!installPath) return null;
   const binPaths = [
     path.join(installPath, 'bin', 'x-ui'),
@@ -38,7 +44,7 @@ function getVersion(installPath) {
   for (const bin of binPaths) {
     if (fs.existsSync(bin)) {
       try {
-        const out = execSync(`${bin} version 2>&1`, { encoding: 'utf8', timeout: 5000 });
+        const { stdout: out } = await execP(`"${bin}" version 2>&1`, { encoding: 'utf8', timeout: 5000 });
         const m = out.match(/(\d+\.\d+(\.\d+)?)/);
         if (m) return m[1];
       } catch {}
@@ -47,12 +53,12 @@ function getVersion(installPath) {
   return null;
 }
 
-function detectConfig(installPath) {
+async function detectConfig(installPath) {
   // 3X-UI stores web config in SQLite database
   const dbPath = '/etc/x-ui/x-ui.db';
   try {
     if (fs.existsSync(dbPath)) {
-      const out = execSync(`sqlite3 "${dbPath}" "SELECT key, value FROM settings WHERE key IN ('webPort','webBasePath','webCertFile','webKeyFile')" 2>&1`, {
+      const { stdout: out } = await execP(`sqlite3 "${dbPath}" "SELECT key, value FROM settings WHERE key IN ('webPort','webBasePath','webCertFile','webKeyFile')" 2>&1`, {
         encoding: 'utf8', timeout: 5000
       });
       const cfg = {};
@@ -112,10 +118,10 @@ function getServerIP() {
   return null;
 }
 
-function getStatus() {
+async function getStatus() {
   const installPath = detectInstallPath();
-  const running = installPath ? getServiceStatus() : false;
-  const version = getVersion(installPath);
+  const running = installPath ? await getServiceStatus() : false;
+  const version = await getVersion(installPath);
 
   // Get memory/CPU info for the x-ui process
   let memory = null;
@@ -127,7 +133,7 @@ function getStatus() {
 
   if (running) {
     try {
-      const psOut = execSync(`ps aux | grep x-ui | grep -v grep 2>&1`, {
+      const { stdout: psOut } = await execP(`ps aux | grep x-ui | grep -v grep 2>&1`, {
         encoding: 'utf8', timeout: 5000
       });
       const lines = psOut.trim().split('\n').filter(Boolean);
@@ -139,7 +145,7 @@ function getStatus() {
     } catch {}
 
     try {
-      const uptimeOut = execSync(`systemctl show x-ui -p ActiveEnterTimestamp --value 2>&1`, {
+      const { stdout: uptimeOut } = await execP(`systemctl show x-ui -p ActiveEnterTimestamp --value 2>&1`, {
         encoding: 'utf8', timeout: 5000
       });
       if (uptimeOut.trim()) {
@@ -150,7 +156,7 @@ function getStatus() {
   }
 
   // 不论运行状态，始终读取 3X-UI 配置（端口、webPath、证书）
-  xuiConfig = detectConfig(installPath);
+  xuiConfig = await detectConfig(installPath);
   if (xuiConfig) {
     if (xuiConfig.webPort) port = xuiConfig.webPort;
     if (xuiConfig.webPath) webPath = xuiConfig.webPath;
@@ -190,7 +196,7 @@ function getStatus() {
 }
 
 async function setProxy(domain) {
-  const status = getStatus();
+  const status = await getStatus();
   if (!status.installed) {
     throw new Error('3X-UI 未安装');
   }
@@ -201,6 +207,7 @@ async function setProxy(domain) {
   if (!status.port) {
     throw new Error('无法读取 3X-UI 端口，请检查 3X-UI 是否正常运行');
   }
+  nginx.validateDomain(domain);
   const isHttps = status.directUrl?.startsWith('https://') || false;
   const protocol = isHttps ? 'https' : 'http';
   const backendUrl = `${protocol}://127.0.0.1:${status.port}`;
@@ -214,7 +221,7 @@ async function setProxy(domain) {
     keyPath = existingCert.keyPath;
   } else {
     try {
-      acme.issueCert(domain);
+      await acme.issueCert(domain);
       existingCert = acme.getCertInfo(domain);
       if (existingCert) {
         certPath = existingCert.certPath;
@@ -225,14 +232,15 @@ async function setProxy(domain) {
     }
   }
 
-  const cfg = config.load();
-  if (!cfg.xui) cfg.xui = {};
-  cfg.xui.proxy = { domain, url: proxyUrl };
-  config.save(cfg);
+  if (!certPath || !keyPath) {
+    throw new Error('SSL 证书申请失败：未找到证书文件');
+  }
 
   // Generate nginx config with SSL.
   // 根路径重定向到 3X-UI webPath，后续请求透传避免 asset 路径翻倍
-  const webPath = status.webPath || '/';
+  // webPath 来自 3X-UI 数据库，写入配置前限制字符集
+  const rawWebPath = status.webPath || '/';
+  const webPath = /^[A-Za-z0-9._\-\/]+$/.test(rawWebPath) ? rawWebPath : '/';
   const nginxConfig = `server {
     listen 443 ssl;
     server_name ${domain};
@@ -263,19 +271,19 @@ server {
 }
 `;
 
-  const sitesPath = '/etc/nginx/sites-enabled';
+  const sitesPath = nginx.getSitesPath();
   if (!fs.existsSync(sitesPath)) {
     fs.mkdirSync(sitesPath, { recursive: true });
   }
 
-  fs.writeFileSync(path.join(sitesPath, 'xui.conf'), nginxConfig, 'utf8');
+  // 自动备份、校验失败回滚、重载失败报错
+  await nginx.writeSiteConfig(path.join(sitesPath, 'xui.conf'), nginxConfig);
 
-  // Validate and reload nginx
-  try {
-    const nginx = require('./nginx');
-    await nginx.validate();
-    await nginx.reload();
-  } catch {}
+  // 配置生效后再记录反代信息
+  const cfg = config.load();
+  if (!cfg.xui) cfg.xui = {};
+  cfg.xui.proxy = { domain, url: proxyUrl };
+  config.save(cfg);
 
   return { domain, url: proxyUrl, port: status.port };
 }
@@ -285,12 +293,10 @@ async function removeProxy() {
   if (cfg.xui) cfg.xui.proxy = null;
   config.save(cfg);
 
-  const sitesPath = '/etc/nginx/sites-enabled';
-  const configPath = path.join(sitesPath, 'xui.conf');
+  const configPath = path.join(nginx.getSitesPath(), 'xui.conf');
   if (fs.existsSync(configPath)) {
     fs.unlinkSync(configPath);
     try {
-      const nginx = require('./nginx');
       await nginx.reload();
     } catch {}
   }

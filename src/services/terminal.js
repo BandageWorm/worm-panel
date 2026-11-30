@@ -18,7 +18,7 @@ function createTerminal(ws, req) {
     return;
   }
 
-  if (!payload) {
+  if (!payload || payload.scope !== 'terminal') {
     ws.close(4001, '认证失败');
     return;
   }

@@ -66,7 +66,8 @@ function parseRules(output) {
     if (!match) continue;
 
     const id = parseInt(match[1], 10);
-    const toRaw = match[2].trim();
+    // IPv6 规则的目标列带 " (v6)" 后缀，先去掉再解析端口与协议
+    const toRaw = match[2].replace(/\s*\(v6\)\s*$/, '').trim();
     const action = match[3].toLowerCase();
     const fromRaw = match[4].trim();
 
@@ -80,7 +81,7 @@ function parseRules(output) {
     }
 
     // 解析来源
-    const from = fromRaw === 'Anywhere' ? '*' : fromRaw;
+    const from = /^Anywhere(\s*\(v6\))?$/.test(fromRaw) ? '*' : fromRaw.replace(/\s*\(v6\)\s*$/, '');
 
     // 判断是否 v6
     const v6 = line.includes('(v6)');
@@ -102,14 +103,17 @@ function getPanelPort() {
 
 // 判断端口是否匹配面板端口
 function isPortMatchPanel(portStr, panelPort) {
-  const port = parseInt(portStr, 10);
-  if (port === panelPort) return true;
-  // 端口范围情况
-  const rangeMatch = portStr.match(/^(\d+):(\d+)$/);
-  if (rangeMatch) {
-    const start = parseInt(rangeMatch[1], 10);
-    const end = parseInt(rangeMatch[2], 10);
-    if (panelPort >= start && panelPort <= end) return true;
+  // ufw 多端口写法 "80,443"，范围写法 "8000:8100"，两者可混用
+  for (const part of String(portStr).split(',')) {
+    const text = part.trim();
+    const rangeMatch = text.match(/^(\d+):(\d+)$/);
+    if (rangeMatch) {
+      const start = parseInt(rangeMatch[1], 10);
+      const end = parseInt(rangeMatch[2], 10);
+      if (panelPort >= start && panelPort <= end) return true;
+    } else if (/^\d+$/.test(text) && parseInt(text, 10) === panelPort) {
+      return true;
+    }
   }
   return false;
 }
@@ -128,8 +132,23 @@ async function getRules() {
 // 添加规则
 async function addRule({ port, protocol, action, from, ipVersion }) {
   if (!port) throw new Error('端口不能为空');
+  // 参数直接传给 ufw，限定格式避免被当成选项或夹带额外参数
+  if (!/^\d{1,5}([:,]\d{1,5})*$/.test(String(port))) {
+    throw new Error('端口格式不合法，支持单端口、逗号分隔多端口或 起:止 范围');
+  }
+  if (protocol && !['tcp', 'udp'].includes(protocol)) {
+    throw new Error('协议只支持 tcp 或 udp');
+  }
+  if (from && from !== '*' && !/^[0-9a-fA-F:.]+(\/\d{1,3})?$/.test(from)) {
+    throw new Error('来源地址格式不合法，需为 IP 或 CIDR');
+  }
   if (!action || !['allow', 'deny', 'reject', 'limit'].includes(action)) {
     throw new Error('无效的动作，支持: allow, deny, reject, limit');
+  }
+
+  // 非放行规则不能覆盖面板端口，否则会把自己锁在外面
+  if (action !== 'allow' && isPortMatchPanel(String(port), getPanelPort())) {
+    throw new Error('不能对面板自身端口添加拒绝/限制规则');
   }
 
   // 根据 ipVersion 确定 from 地址

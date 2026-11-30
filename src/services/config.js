@@ -45,6 +45,8 @@ function ensureDataDir() {
   }
 }
 
+let corruptBackedUp = false;
+
 function load() {
   ensureDataDir();
   if (!fs.existsSync(CONFIG_PATH)) {
@@ -55,13 +57,22 @@ function load() {
     const raw = fs.readFileSync(CONFIG_PATH, 'utf8');
     return { ...DEFAULT_CONFIG, ...JSON.parse(raw) };
   } catch {
+    // 解析失败：保留损坏文件的副本，避免后续 save 把密码哈希等数据永久覆盖。
+    // load() 调用频繁，同一个进程只备份一次，避免磁盘上堆满副本
+    if (!corruptBackedUp) {
+      corruptBackedUp = true;
+      try { fs.copyFileSync(CONFIG_PATH, `${CONFIG_PATH}.corrupt-${Date.now()}`); } catch {}
+    }
     return { ...DEFAULT_CONFIG };
   }
 }
 
+// 先写临时文件再 rename，进程中途崩溃也不会留下写了一半的 config.json
 function save(config) {
   ensureDataDir();
-  fs.writeFileSync(CONFIG_PATH, JSON.stringify(config, null, 2), 'utf8');
+  const tmp = `${CONFIG_PATH}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify(config, null, 2), 'utf8');
+  fs.renameSync(tmp, CONFIG_PATH);
 }
 
 // 合并默认值，避免老配置里只写了部分字段时读到 undefined

@@ -212,10 +212,13 @@ function disconnect() {
 
 // ── rclone execution ──
 
-function webdavExec(args, syncCfg) {
+// 普通命令 2 分钟超时；rclone sync 传输大文件需要更久，调用方显式传入
+const SYNC_TIMEOUT = 60 * 60 * 1000;
+
+function webdavExec(args, syncCfg, timeout = 120000) {
   return new Promise((resolve, reject) => {
     const env = buildRcloneEnv(syncCfg);
-    const child = execFile('rclone', args, { env, timeout: 120000 }, (err, stdout, stderr) => {
+    const child = execFile('rclone', args, { env, timeout, maxBuffer: 16 * 1024 * 1024 }, (err, stdout, stderr) => {
       if (err) {
         const msg = stderr ? stderr.trim().split('\n').pop() : (err.message || 'rclone 执行失败');
         reject(new Error(msg));
@@ -252,7 +255,7 @@ async function backup() {
   try {
     const remotePath = 'syncremote:worm-panel-backup/notes';
     await webdavExec(['mkdir', remotePath], sync).catch(() => {});
-    await webdavExec(['sync', NOTES_DIR, remotePath, '--progress', '--stats-one-line'], sync);
+    await webdavExec(['sync', NOTES_DIR, remotePath, '--progress', '--stats-one-line'], sync, SYNC_TIMEOUT);
     const listing = await webdavExec(['lsf', '--format', 'sp', '--separator', '|', remotePath], sync);
     if (listing) {
       const lines = listing.split('\n').filter(Boolean);
@@ -300,7 +303,7 @@ async function restore() {
   const sync = cfg.sync || {};
   if (!sync.webdavUrl) throw new Error('未配置 WebDAV 连接');
 
-  await webdavExec(['sync', 'syncremote:worm-panel-backup/notes', NOTES_DIR], sync);
+  await webdavExec(['sync', 'syncremote:worm-panel-backup/notes', NOTES_DIR], sync, SYNC_TIMEOUT);
   return { success: true };
 }
 
@@ -388,7 +391,7 @@ async function syncDrive() {
   try {
     const remotePath = 'syncremote:worm-panel-backup/drive';
     await webdavExec(['mkdir', remotePath], syncCfg).catch(() => {});
-    await webdavExec(['sync', DRIVE_DIR, remotePath, '--progress', '--stats-one-line'], syncCfg);
+    await webdavExec(['sync', DRIVE_DIR, remotePath, '--progress', '--stats-one-line'], syncCfg, SYNC_TIMEOUT);
     logger.info('Drive', '备份盘同步完成');
   } catch (e) {
     status = 'fail';

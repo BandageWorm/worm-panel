@@ -167,8 +167,21 @@ function publicDownload(req, res) {
       res.status(416).setHeader('Content-Range', `bytes */${total}`);
       return res.end();
     }
-    let start = match[1] === '' ? 0 : parseInt(match[1], 10);
-    let end = match[2] === '' ? total - 1 : parseInt(match[2], 10);
+    let start;
+    let end;
+    if (match[1] === '') {
+      // 后缀区间 bytes=-N：取文件最后 N 个字节
+      const suffix = match[2] === '' ? 0 : parseInt(match[2], 10);
+      if (!suffix) {
+        res.status(416).setHeader('Content-Range', `bytes */${total}`);
+        return res.end();
+      }
+      start = Math.max(0, total - suffix);
+      end = total - 1;
+    } else {
+      start = parseInt(match[1], 10);
+      end = match[2] === '' ? total - 1 : parseInt(match[2], 10);
+    }
 
     // 区间非法：起点越界或起点大于终点
     if (isNaN(start) || start >= total || start > end) {

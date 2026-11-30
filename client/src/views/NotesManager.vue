@@ -80,7 +80,7 @@ import { ElMessage, ElMessageBox } from 'element-plus'
 import MarkdownIt from 'markdown-it'
 import { get, post, put, del } from '../api'
 
-const md = new MarkdownIt({ html: true, linkify: true })
+const md = new MarkdownIt({ html: false, linkify: true })
 
 const loading = ref(true)
 const notes = ref([])

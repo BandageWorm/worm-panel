@@ -2,7 +2,7 @@ const fs = require('fs');
 const path = require('path');
 const { execFile, execFileSync } = require('child_process');
 const { promisify } = require('util');
-const pm2 = require('pm2');
+const pm2svc = require('./pm2');
 const logger = require('../utils/logger');
 
 const execFileAsync = promisify(execFile);
@@ -35,6 +35,40 @@ function validateBranch(branch) {
 }
 
 // 输入校验：项目名只允许安全字符
+function validateEntry(entry) {
+  if (entry === undefined || entry === null || entry === '') return;
+  if (typeof entry !== 'string' || !/^[A-Za-z0-9._\/][A-Za-z0-9._\-\/]*$/.test(entry) || entry.includes('..')) {
+    throw new Error('入口文件路径不合法');
+  }
+}
+
+function validatePortValue(port) {
+  if (port === undefined || port === null || port === '') return;
+  const n = Number(port);
+  if (!Number.isInteger(n) || n < 1 || n > 65535) {
+    throw new Error('端口必须是 1-65535 之间的整数');
+  }
+}
+
+// 只允许已知安全的启动命令前缀，且必须在 clone 之前校验
+const ALLOWED_COMMANDS = ['npm', 'npx', 'node', 'pnpm', 'yarn', 'bun'];
+function validateCommand(command) {
+  const bin = String(command || 'npm start').trim().split(/\s+/)[0];
+  if (!ALLOWED_COMMANDS.includes(bin)) {
+    throw new Error(`不允许的启动命令: ${bin}，仅支持: ${ALLOWED_COMMANDS.join(', ')}`);
+  }
+}
+
+// 浅克隆默认分支时，记录真实分支名而不是用户填的
+function detectBranch(projectPath, fallback) {
+  try {
+    const out = execFileSync('git', ['rev-parse', '--abbrev-ref', 'HEAD'], { cwd: projectPath, encoding: 'utf8' }).trim();
+    return out && out !== 'HEAD' ? out : fallback;
+  } catch {
+    return fallback;
+  }
+}
+
 function validateName(name) {
   if (!name || typeof name !== 'string') {
     throw new Error('项目名不能为空');
@@ -90,11 +124,27 @@ function resolveNpxBin() {
   }
 }
 
+// 经 PM2 队列启动进程；失败时清理已克隆的目录并给出可读错误。
+// 应用首次启动可能要跑构建/预热，用慢操作预算，避免被默认 30s 超时误杀
+async function startPm2App(options, projectPath) {
+  try {
+    await pm2svc.withClient(client => client.start(options), pm2svc.SLOW_OP_TIMEOUT_MS);
+  } catch (startErr) {
+    try { fs.rmSync(projectPath, { recursive: true, force: true }); } catch {}
+    const msg = Array.isArray(startErr)
+      ? startErr.map(e => e && e.message ? e.message : String(e)).join('; ')
+      : (startErr && startErr.message ? startErr.message : JSON.stringify(startErr));
+    throw new Error('PM2 启动失败: ' + msg);
+  }
+}
+
 async function deploy({ repo, name, entry, branch, port }) {
   // 输入校验
   validateRepo(repo);
   validateName(name);
   validateBranch(branch);
+  validateEntry(entry);
+  validatePortValue(port);
 
   const projects = getProjects();
   if (projects.find(p => p.name === name)) {
@@ -135,12 +185,7 @@ async function deploy({ repo, name, entry, branch, port }) {
 
   const npxBin = resolveNpxBin();
 
-  await new Promise((resolve, reject) => {
-    pm2.connect(err => {
-      if (err && !err.message.includes('already connected')) {
-        return reject(new Error('PM2 连接失败: ' + err.message));
-      }
-      pm2.start({
+  await startPm2App({
         script: npxBin,
         args: ['wrangler', 'dev', entry || 'index.js', '--port', String(port || 8787), '--ip', '0.0.0.0', '--compatibility-date', '2026-05-03'],
         cwd: projectPath,
@@ -152,26 +197,14 @@ async function deploy({ repo, name, entry, branch, port }) {
         log_date_format: 'MM-DD HH:mm:ss',
         max_restarts: 5,
         min_uptime: 10000
-      }, (startErr) => {
-        pm2.disconnect();
-        if (startErr) {
-          try { fs.rmSync(projectPath, { recursive: true, force: true }); } catch {}
-          const msg = Array.isArray(startErr)
-            ? startErr.map(e => e && e.message ? e.message : String(e)).join('; ')
-            : (startErr && startErr.message ? startErr.message : JSON.stringify(startErr));
-          return reject(new Error('PM2 启动失败: ' + msg));
-        }
-        resolve();
-      });
-    });
-  });
+  }, projectPath);
 
   // 4. Save record
   const record = {
     name,
     repo,
     entry: entry || 'index.js',
-    branch: branch || 'main',
+    branch: detectBranch(projectPath, branch || 'main'),
     port: port || 8787,
     path: projectPath,
     createdAt: new Date().toISOString()
@@ -225,18 +258,7 @@ async function removeProject(name) {
   const projectPath = idx !== -1 ? (projects[idx].path || path.join(WORKERS_CODE_DIR, name)) : path.join(WORKERS_CODE_DIR, name);
 
   // Stop & delete pm2 process (tolerate if not found)
-  await new Promise((resolve) => {
-    pm2.connect(err => {
-      if (err && !err.message.includes('already connected')) {
-        pm2.disconnect();
-        return resolve();
-      }
-      pm2.delete(name, () => {
-        pm2.disconnect();
-        resolve();
-      });
-    });
-  });
+  await pm2svc.withClient(client => client.delete(name)).catch(() => {});
 
   // Delete local files
   try { fs.rmSync(projectPath, { recursive: true, force: true }); } catch {}
@@ -255,6 +277,8 @@ async function deployGeneric({ repo, name, branch, command, port }) {
   validateRepo(repo);
   validateName(name);
   validateBranch(branch);
+  validateCommand(command);
+  validatePortValue(port);
 
   const projects = getProjects();
   if (projects.find(p => p.name === name)) {
@@ -296,11 +320,7 @@ async function deployGeneric({ repo, name, branch, command, port }) {
   let scriptBin = parts[0];
   const scriptArgs = parts.slice(1);
 
-  // 只允许已知安全的命令前缀
-  const ALLOWED_COMMANDS = ['npm', 'npx', 'node', 'pnpm', 'yarn', 'bun'];
-  if (!ALLOWED_COMMANDS.includes(scriptBin)) {
-    throw new Error(`不允许的启动命令: ${scriptBin}，仅支持: ${ALLOWED_COMMANDS.join(', ')}`);
-  }
+  // 白名单已在 clone 之前由 validateCommand 校验
 
   // 解析完整路径
   try {
@@ -313,15 +333,10 @@ async function deployGeneric({ repo, name, branch, command, port }) {
 
   logger.info('GitWorker', `Starting pm2 with: ${scriptBin} ${scriptArgs.join(' ')}`);
 
-  await new Promise((resolve, reject) => {
-    pm2.connect(err => {
-      if (err && !err.message.includes('already connected')) {
-        return reject(new Error('PM2 连接失败: ' + err.message));
-      }
-      const env = { PATH: buildPath() };
-      if (port) env.PORT = String(port);
+  const env = { PATH: buildPath() };
+  if (port) env.PORT = String(port);
 
-      pm2.start({
+  await startPm2App({
         script: scriptBin,
         args: scriptArgs,
         cwd: projectPath,
@@ -333,22 +348,10 @@ async function deployGeneric({ repo, name, branch, command, port }) {
         log_date_format: 'MM-DD HH:mm:ss',
         max_restarts: 5,
         min_uptime: 10000
-      }, (startErr) => {
-        pm2.disconnect();
-        if (startErr) {
-          try { fs.rmSync(projectPath, { recursive: true, force: true }); } catch {}
-          const msg = Array.isArray(startErr)
-            ? startErr.map(e => e && e.message ? e.message : String(e)).join('; ')
-            : (startErr && startErr.message ? startErr.message : JSON.stringify(startErr));
-          return reject(new Error('PM2 启动失败: ' + msg));
-        }
-        resolve();
-      });
-    });
-  });
+  }, projectPath);
 
   // 4. Save record
-  const record = { name, repo, command: cmd, branch: branch || 'main', port: port || null, type: 'generic', path: projectPath, createdAt: new Date().toISOString() };
+  const record = { name, repo, command: cmd, branch: detectBranch(projectPath, branch || 'main'), port: port || null, type: 'generic', path: projectPath, createdAt: new Date().toISOString() };
   projects.push(record);
   saveProjects(projects);
 

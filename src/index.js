@@ -4,9 +4,12 @@ const path = require('path');
 
 const authMiddleware = require('./middleware/auth');
 const logger = require('./utils/logger');
+const { signScopedTicket } = require('./utils/crypto');
 
 function createApp() {
   const app = express();
+  // 反代模式下经 nginx 转发，按 X-Forwarded-For 取真实客户端 IP（登录限速依赖它）
+  app.set('trust proxy', 'loopback');
 
   app.use(cors());
   app.use(express.json({ limit: '2mb' }));
@@ -43,6 +46,11 @@ function createApp() {
   // Public routes (no auth required)
   app.use('/api/auth', require('./routes/auth'));
   app.use('/api/setup', require('./routes/setup'));
+
+  // 终端 WebSocket 一次性票据：长期 JWT 不再出现在 URL 中
+  app.get('/api/terminal/ticket', authMiddleware, (req, res) => {
+    res.json({ ticket: signScopedTicket('terminal', '30s') });
+  });
 
   // Protected routes
   app.use('/api/dashboard', authMiddleware, require('./routes/dashboard'));
@@ -82,9 +90,10 @@ function createApp() {
 
   // SPA fallback
   app.get('*', (req, res) => {
-    if (!req.path.startsWith('/api')) {
-      res.sendFile(path.join(publicDir, 'index.html'));
+    if (req.path.startsWith('/api')) {
+      return res.status(404).json({ error: '接口不存在' });
     }
+    res.sendFile(path.join(publicDir, 'index.html'));
   });
 
   return app;

@@ -1,4 +1,5 @@
 const { verifyToken } = require('../utils/crypto');
+const config = require('../services/config');
 
 // 仅这两个下载端点允许用 ?ticket= 鉴权：
 // 浏览器原生下载（a[href]）无法设置请求头，用短时效票据替代 Bearer token。
@@ -24,6 +25,15 @@ module.exports = function authMiddleware(req, res, next) {
     // 票据必须是一次下载用途，且只能下载签发时指定的那一个路径
     if (ticket && (payload.scope !== 'download' || payload.p !== req.query.path)) {
       return res.status(401).json({ error: '下载票据无效' });
+    }
+    // 带 scope 的票据（下载/终端）只能用于其专属用途，不能当登录 token 调用其他接口
+    if (bearer && payload.scope) {
+      return res.status(401).json({ error: '令牌用途不匹配' });
+    }
+    // 修改密码后，此前签发的 token 全部失效
+    const validAfter = Number(config.load().tokensValidAfter) || 0;
+    if (validAfter && (payload.iat || 0) * 1000 < validAfter) {
+      return res.status(401).json({ error: '登录已失效，请重新登录' });
     }
     req.user = payload;
     next();

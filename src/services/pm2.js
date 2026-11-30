@@ -57,11 +57,48 @@ function bindClient() {
   };
 }
 
+// pm2 模块是进程内单例，connect/disconnect 并发交错会让别的请求中途断连。
+// 所有 PM2 操作排成一条队列：连接 → 执行 → 断开（finally 保证出错也断开）。
+// 单个任务超时后放弃等待并强制断开，避免 PM2 守护进程卡住时整条队列被堵死。
+// 注意：超时只能「放弃等待」，无法中止 pm2 侧已经发出的命令。像 updateProcess 这种
+// 「先 delete 再 start」的操作若在 start 阶段超时，进程会停在已删除未启动的中间态，
+// 需要用户重新点一次启动；reloadAll 超时则可能只重载了一部分进程。
+// 因此慢操作（遍历全部进程、等待应用启动）单独使用 SLOW_OP_TIMEOUT_MS。
+const OP_TIMEOUT_MS = 30000;
+const SLOW_OP_TIMEOUT_MS = 90000;
+let queue = Promise.resolve();
+function withClient(fn, timeoutMs = OP_TIMEOUT_MS) {
+  const run = queue.then(async () => {
+    let timer;
+    const timeout = new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error('PM2 操作超时')), timeoutMs);
+    });
+    try {
+      return await Promise.race([
+        (async () => {
+          await connect();
+          return fn(bindClient());
+        })(),
+        timeout
+      ]);
+    } finally {
+      clearTimeout(timer);
+      disconnect();
+    }
+  });
+  queue = run.catch(() => {});
+  return run;
+}
+
+// 进程名用于拼日志路径，只允许安全字符
+function assertSafeName(name) {
+  if (typeof name !== 'string' || !/^[a-zA-Z0-9._\-]+$/.test(name) || name.includes('..')) {
+    throw new Error('进程名不合法');
+  }
+}
+
 async function list() {
-  await connect();
-  const client = bindClient();
-  const processes = await client.list();
-  disconnect();
+  const processes = await withClient(client => client.list());
   return processes.map(p => ({
     name: p.name,
     pid: p.pid,
@@ -77,85 +114,67 @@ async function list() {
 }
 
 async function restart(name) {
-  await connect();
-  const client = bindClient();
-  await client.restart(name);
-  disconnect();
+  await withClient(client => client.restart(name));
 }
 
 async function stop(name) {
-  await connect();
-  const client = bindClient();
-  await client.stop(name);
-  disconnect();
+  await withClient(client => client.stop(name));
 }
 
 async function reload(name) {
-  await connect();
-  const client = bindClient();
-  await client.reload(name);
-  disconnect();
+  await withClient(client => client.reload(name));
 }
 
 async function reloadAll() {
-  await connect();
-  const client = bindClient();
-
-  let names = [];
-  try {
-    const processes = await client.list();
-    names = processes.map(p => p.name);
-  } catch {
-    names = [];
-  }
-
-  // 无进程时为空操作
-  const reloaded = [];
-  for (const name of names) {
+  return withClient(async client => {
+    let names = [];
     try {
-      await client.reload(name);
-      reloaded.push(name);
+      const processes = await client.list();
+      names = processes.map(p => p.name);
     } catch {
-      // 单个进程 reload 失败不影响其余进程
+      names = [];
     }
-  }
 
-  disconnect();
-  return reloaded;
+    // 无进程时为空操作
+    const reloaded = [];
+    for (const name of names) {
+      try {
+        await client.reload(name);
+        reloaded.push(name);
+      } catch {
+        // 单个进程 reload 失败不影响其余进程
+      }
+    }
+    return reloaded;
+  }, SLOW_OP_TIMEOUT_MS);
 }
 
 async function start(name) {
-  await connect();
-  const client = bindClient();
+  await withClient(async client => {
+    // 检查进程是否已在 PM2 列表中
+    const processes = await client.list();
+    const proc = processes.find(p => p.name === name);
 
-  // 检查进程是否已在 PM2 列表中
-  const processes = await client.list();
-  const proc = processes.find(p => p.name === name);
-
-  if (proc) {
-    // 进程存在（可能是 stopped 状态），直接 restart
-    await client.restart(name);
-  } else {
-    // 进程完全不在 PM2 中，尝试从 ecosystem 配置启动
-    const configPath = getConfigPath();
-    if (configPath && fs.existsSync(configPath)) {
-      await client.start({
-        script: configPath,
-        args: ['--only', name]
-      });
+    if (proc) {
+      // 进程存在（可能是 stopped 状态），直接 restart
+      await client.restart(name);
     } else {
-      throw new Error(`进程 ${name} 不存在且未找到 ecosystem 配置`);
+      // 进程完全不在 PM2 中，尝试从 ecosystem 配置启动
+      const configPath = getConfigPath();
+      if (configPath && fs.existsSync(configPath)) {
+        await client.start({
+          script: configPath,
+          args: ['--only', name]
+        });
+      } else {
+        throw new Error(`进程 ${name} 不存在且未找到 ecosystem 配置`);
+      }
     }
-  }
-
-  disconnect();
+  }, SLOW_OP_TIMEOUT_MS);
 }
 
 async function removeProcess(name) {
-  await connect();
-  const client = bindClient();
-  await client.delete(name);
-  disconnect();
+  await withClient(client => client.delete(name));
 }
 
 const LOG_DIRS = [
@@ -165,6 +184,7 @@ const LOG_DIRS = [
 ];
 
 function clearLogs(name) {
+  assertSafeName(name);
   let deleted = false;
   for (const logDir of LOG_DIRS) {
     for (const suffix of ['-out.log', '-error.log']) {
@@ -179,6 +199,7 @@ function clearLogs(name) {
 }
 
 function getLogs(name, lines = 200) {
+  assertSafeName(name);
   for (const logDir of LOG_DIRS) {
     const logFile = path.join(logDir, `${name}-out.log`);
     if (fs.existsSync(logFile)) {
@@ -192,54 +213,47 @@ function getLogs(name, lines = 200) {
 }
 
 async function describe(name) {
-  await connect();
-  const client = bindClient();
-  const processes = await client.list();
-  disconnect();
+  const processes = await withClient(client => client.list());
   const proc = processes.find(p => p.name === name);
   if (!proc) throw new Error(`进程 ${name} 不存在`);
   return proc;
 }
 
+// 先 delete 再 start，两段都可能耗时；超时只会放弃等待，进程可能停在「已删除未启动」
 async function updateProcess(name, updates) {
-  await connect();
-  const client = bindClient();
+  return withClient(async client => {
+    // Get current process to read existing props
+    const processes = await client.list();
+    const proc = processes.find(p => p.name === name);
 
-  // Get current process to read existing props
-  const processes = await client.list();
-  const proc = processes.find(p => p.name === name);
+    // Delete old process
+    try { await client.delete(name); } catch {}
 
-  // Delete old process
-  try { await client.delete(name); } catch {}
+    // Build new start options
+    const env = { ...(proc?.pm2_env?.env || {}) };
+    if (updates.port) {
+      env.PORT = String(updates.port);
+    } else if (updates.port === '' || updates.port === null) {
+      delete env.PORT;
+    }
 
-  // Build new start options
-  const env = { ...(proc?.pm2_env?.env || {}) };
-  if (updates.port) {
-    env.PORT = String(updates.port);
-  } else if (updates.port === '' || updates.port === null) {
-    delete env.PORT;
-  }
+    const options = {
+      script: updates.script || proc?.pm2_env?.pm_exec_path || name,
+      name: updates.name || name,
+      cwd: updates.cwd || proc?.pm2_env?.pm_cwd || process.cwd(),
+      interpreter: updates.interpreter || proc?.pm2_env?.exec_interpreter || undefined,
+      env,
+      log_date_format: 'MM-DD HH:mm:ss'
+    };
+    if (updates.args) {
+      options.args = typeof updates.args === 'string'
+        ? updates.args.split(' ').filter(Boolean)
+        : updates.args;
+    }
 
-  const options = {
-    script: updates.script || proc?.pm2_env?.pm_exec_path || name,
-    name: updates.name || name,
-    cwd: updates.cwd || proc?.pm2_env?.pm_cwd || process.cwd(),
-    interpreter: updates.interpreter || proc?.pm2_env?.exec_interpreter || undefined,
-    env,
-    log_date_format: 'MM-DD HH:mm:ss'
-  };
-  if (updates.args) {
-    options.args = typeof updates.args === 'string'
-      ? updates.args.split(' ').filter(Boolean)
-      : updates.args;
-  }
-  if (updates.name && updates.name !== name) {
-    options.name = updates.name;
-  }
-
-  await client.start(options);
-  disconnect();
-  return options;
+    await client.start(options);
+    return options;
+  }, SLOW_OP_TIMEOUT_MS);
 }
 
 function getConfigPath() {
@@ -261,4 +275,4 @@ function saveConfig(content) {
   return configPath;
 }
 
-module.exports = { list, restart, stop, reload, reloadAll, start, describe, updateProcess, removeProcess, getLogs, clearLogs, getConfig, saveConfig };
+module.exports = { list, restart, stop, reload, reloadAll, start, describe, updateProcess, removeProcess, withClient, OP_TIMEOUT_MS, SLOW_OP_TIMEOUT_MS, getLogs, clearLogs, getConfig, saveConfig };

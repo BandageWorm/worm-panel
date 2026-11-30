@@ -518,6 +518,7 @@ function batchMove(paths, dest) {
 }
 
 module.exports = {
+  safeResolve,
   listDir,
   getFileInfo,
   deleteItem,

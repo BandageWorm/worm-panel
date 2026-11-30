@@ -69,9 +69,13 @@ router.get('/download', (req, res) => {
       return res.status(400).json({ error: '路径不能为空' });
     }
     const info = files.getFileInfo(filePath);
-    res.download(info.path, info.name);
+    res.download(info.path, info.name, { dotfiles: 'allow' }, (err) => {
+      if (err && !res.headersSent) {
+        res.status(err.status === 404 ? 404 : 500).json({ error: err.message });
+      }
+    });
   } catch (e) {
-    res.status(400).json({ error: e.message });
+    res.status(statusFor(e.message)).json({ error: e.message });
   }
 });
 
@@ -94,14 +98,8 @@ router.post('/upload', (req, res) => {
         return res.status(400).json({ error: '请选择文件' });
       }
 
-      const targetDir = path.resolve(destDir);
-
-      // Ensure targetDir starts with /
-      if (!targetDir.startsWith('/')) {
-        // Clean up temp file
-        fs.unlinkSync(req.file.path);
-        return res.status(400).json({ error: '只允许绝对路径' });
-      }
+      // 与其他文件接口一致：必须是绝对路径，且不能落在 /proc /sys /dev 下
+      const targetDir = files.safeResolve(destDir);
 
       if (!fs.existsSync(targetDir)) {
         throw new Error('目标目录不存在');
@@ -112,7 +110,14 @@ router.post('/upload', (req, res) => {
       const targetPath = assertInside(targetDir, path.join(targetDir, safeName));
 
       // Move file from temp location
-      fs.renameSync(req.file.path, targetPath);
+      try {
+        fs.renameSync(req.file.path, targetPath);
+      } catch (e) {
+        // 临时目录与目标目录不在同一文件系统（EXDEV）：复制后删除临时文件
+        if (e.code !== 'EXDEV') throw e;
+        fs.copyFileSync(req.file.path, targetPath);
+        fs.unlinkSync(req.file.path);
+      }
 
       res.json({ success: true, name: safeName, path: targetPath });
     } catch (e) {
@@ -166,7 +171,7 @@ router.get('/read', (req, res) => {
     res.json(result);
   } catch (e) {
     const status = e.message === '文件不存在' ? 404
-      : e.message === '文件过大无法编辑（超过 1MB）' ? 413
+      : e.message.startsWith('文件过大无法编辑') ? 413
       : 400;
     res.status(status).json({ error: e.message });
   }

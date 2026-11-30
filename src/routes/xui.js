@@ -4,12 +4,20 @@ const logger = require('../utils/logger');
 
 const router = Router();
 
-router.get('/status', (req, res) => {
-  res.json(xui.getStatus());
+router.get('/status', async (req, res) => {
+  try {
+    res.json(await xui.getStatus());
+  } catch (e) {
+    res.status(500).json({ error: e.message });
+  }
 });
 
-router.get('/info', (req, res) => {
-  res.json(xui.getStatus());
+router.get('/info', async (req, res) => {
+  try {
+    res.json(await xui.getStatus());
+  } catch (e) {
+    res.status(500).json({ error: e.message });
+  }
 });
 
 router.post('/proxy', async (req, res) => {

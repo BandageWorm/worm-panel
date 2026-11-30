@@ -461,7 +461,11 @@ async function emit(ruleId, target, detail, level) {
   return deliver(rule, target, level || rule.level, detail, null);
 }
 
+// 上一轮未结束时跳过本轮，避免重叠评估导致重复告警
+let ticking = false;
 async function tick() {
+  if (ticking) return;
+  ticking = true;
   try {
     await checkThresholdRules();
     await checkCertRule();
@@ -470,6 +474,8 @@ async function tick() {
     await retryPending();
   } catch (err) {
     logger.warn('Alerts', '规则评估失败：' + (err.message || err));
+  } finally {
+    ticking = false;
   }
   if (dirty) saveState();
 }

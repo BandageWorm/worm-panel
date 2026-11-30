@@ -25,6 +25,7 @@ function getJwtSecret() {
   const secret = crypto.randomBytes(32).toString('hex');
   try {
     let cfg = {};
+    fs.mkdirSync(path.dirname(configPath), { recursive: true });
     if (fs.existsSync(configPath)) {
       cfg = JSON.parse(fs.readFileSync(configPath, 'utf8'));
     }
@@ -60,4 +61,9 @@ function signDownloadTicket(filePath, expiresIn = '5m') {
   return jwt.sign({ sub: 'admin', scope: 'download', p: filePath }, JWT_SECRET, { expiresIn });
 }
 
-module.exports = { hashPassword, comparePassword, signToken, verifyToken, signDownloadTicket, JWT_SECRET };
+// 通用短时效票据（如终端 WebSocket），避免把长期 JWT 放进 URL
+function signScopedTicket(scope, expiresIn = '30s') {
+  return jwt.sign({ sub: 'admin', scope }, JWT_SECRET, { expiresIn });
+}
+
+module.exports = { hashPassword, comparePassword, signToken, verifyToken, signDownloadTicket, signScopedTicket, JWT_SECRET };
