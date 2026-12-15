@@ -43,9 +43,13 @@ onMounted(async () => {
     router.push('/')
     return
   }
-  const status = await get('/setup/status')
-  if (!status.initialized) {
-    router.push('/setup')
+  try {
+    const status = await get('/setup/status')
+    if (!status.initialized) {
+      router.push('/setup')
+    }
+  } catch (e) {
+    error.value = e.message || '无法连接面板服务'
   }
 })
 

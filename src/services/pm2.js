@@ -162,10 +162,8 @@ async function start(name) {
       // 进程完全不在 PM2 中，尝试从 ecosystem 配置启动
       const configPath = getConfigPath();
       if (configPath && fs.existsSync(configPath)) {
-        await client.start({
-          script: configPath,
-          args: ['--only', name]
-        });
+        // 传配置文件路径与 { only } 选项，让 PM2 读取 ecosystem 配置启动指定应用
+        await client.start(configPath, { only: name });
       } else {
         throw new Error(`进程 ${name} 不存在且未找到 ecosystem 配置`);
       }
@@ -185,27 +183,45 @@ const LOG_DIRS = [
 
 function clearLogs(name) {
   assertSafeName(name);
-  let deleted = false;
+  let cleared = false;
   for (const logDir of LOG_DIRS) {
     for (const suffix of ['-out.log', '-error.log']) {
       const logFile = path.join(logDir, `${name}${suffix}`);
       if (fs.existsSync(logFile)) {
-        fs.unlinkSync(logFile);
-        deleted = true;
+        // 运行中的进程仍持有文件描述符，截断而非删除，避免后续日志写入不可见
+        try { fs.truncateSync(logFile, 0); } catch {}
+        cleared = true;
       }
     }
   }
-  return deleted;
+  return cleared;
 }
 
 function getLogs(name, lines = 200) {
   assertSafeName(name);
+  const count = Math.min(2000, Math.max(1, parseInt(lines, 10) || 200));
   for (const logDir of LOG_DIRS) {
     const logFile = path.join(logDir, `${name}-out.log`);
     if (fs.existsSync(logFile)) {
-      const content = fs.readFileSync(logFile, 'utf8');
+      const stat = fs.statSync(logFile);
+      const maxBytes = 1024 * 1024;
+      const start = Math.max(0, stat.size - maxBytes);
+      const length = stat.size - start;
+      if (length <= 0) return '';
+      const buf = Buffer.alloc(length);
+      const fd = fs.openSync(logFile, 'r');
+      try {
+        fs.readSync(fd, buf, 0, length, start);
+      } finally {
+        fs.closeSync(fd);
+      }
+      let content = buf.toString('utf8');
+      if (start > 0) {
+        const idx = content.indexOf('\n');
+        if (idx !== -1) content = content.slice(idx + 1);
+      }
       const logLines = content.split('\n').filter(Boolean);
-      return logLines.slice(-lines).join('\n');
+      return logLines.slice(-count).join('\n');
     }
   }
 
@@ -217,6 +233,19 @@ async function describe(name) {
   const proc = processes.find(p => p.name === name);
   if (!proc) throw new Error(`进程 ${name} 不存在`);
   return proc;
+}
+
+// 解析带引号的启动参数，避免含空格的参数被拆散
+function parseArgs(input) {
+  if (Array.isArray(input)) return input;
+  const str = String(input || '');
+  const out = [];
+  const re = /"([^"]*)"|'([^']*)'|(\S+)/g;
+  let m;
+  while ((m = re.exec(str)) !== null) {
+    out.push(m[1] !== undefined ? m[1] : (m[2] !== undefined ? m[2] : m[3]));
+  }
+  return out;
 }
 
 // 先 delete 再 start，两段都可能耗时；超时只会放弃等待，进程可能停在「已删除未启动」
@@ -231,24 +260,34 @@ async function updateProcess(name, updates) {
 
     // Build new start options
     const env = { ...(proc?.pm2_env?.env || {}) };
-    if (updates.port) {
-      env.PORT = String(updates.port);
-    } else if (updates.port === '' || updates.port === null) {
-      delete env.PORT;
+    if (updates.port !== undefined) {
+      if (updates.port === '' || updates.port === null) {
+        delete env.PORT;
+      } else {
+        env.PORT = String(updates.port);
+      }
     }
 
     const options = {
       script: updates.script || proc?.pm2_env?.pm_exec_path || name,
       name: updates.name || name,
       cwd: updates.cwd || proc?.pm2_env?.pm_cwd || process.cwd(),
-      interpreter: updates.interpreter || proc?.pm2_env?.exec_interpreter || undefined,
+      interpreter: updates.interpreter !== undefined
+        ? (updates.interpreter || undefined)
+        : (proc?.pm2_env?.exec_interpreter || undefined),
       env,
-      log_date_format: 'MM-DD HH:mm:ss'
+      log_date_format: proc?.pm2_env?.log_date_format || 'MM-DD HH:mm:ss'
     };
-    if (updates.args) {
-      options.args = typeof updates.args === 'string'
-        ? updates.args.split(' ').filter(Boolean)
-        : updates.args;
+    if (proc?.pm2_env?.pm_out_log_path) options.out_file = proc.pm2_env.pm_out_log_path;
+    if (proc?.pm2_env?.pm_err_log_path) options.error_file = proc.pm2_env.pm_err_log_path;
+    if (proc?.pm2_env?.merge_logs !== undefined) options.merge_logs = proc.pm2_env.merge_logs;
+    if (proc?.pm2_env?.max_restarts !== undefined) options.max_restarts = proc.pm2_env.max_restarts;
+    if (proc?.pm2_env?.min_uptime !== undefined) options.min_uptime = proc.pm2_env.min_uptime;
+
+    if (updates.args !== undefined) {
+      options.args = parseArgs(updates.args);
+    } else if (proc?.pm2_env?.args !== undefined) {
+      options.args = parseArgs(proc.pm2_env.args);
     }
 
     await client.start(options);

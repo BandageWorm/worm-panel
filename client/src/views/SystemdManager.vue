@@ -43,6 +43,7 @@
               :model-value="row.enabled === 'enabled'"
               size="small"
               :disabled="isProtected(row.name) && row.enabled === 'enabled'"
+              @click.stop
               @change="(val) => handleToggleEnabled(row, val)"
             />
           </template>
@@ -97,7 +98,7 @@
           <div class="logs-section">
             <div class="logs-header">
               <span class="logs-title">最近日志</span>
-              <el-button size="small" @click="fetchLogs" :loading="logsLoading">刷新日志</el-button>
+              <el-button size="small" @click="fetchLogs()" :loading="logsLoading">刷新日志</el-button>
             </div>
             <pre class="log-output" v-if="logsContent">{{ logsContent }}</pre>
             <el-empty v-else description="暂无日志" :image-size="60" />
@@ -225,34 +226,49 @@ async function handleToggleEnabled(row, enabled) {
   }
 }
 
+let detailSeq = 0
 async function handleRowClick(row) {
+  const seq = ++detailSeq
+  const serviceName = row.name
   detailService.value = row
   detailVisible.value = true
   detailLoading.value = true
+  detailData.value = null
   logsContent.value = ''
 
   try {
-    detailData.value = await get(`/systemd/services/${row.name}`)
+    const data = await get(`/systemd/services/${serviceName}`)
+    if (seq !== detailSeq) return
+    detailData.value = data
   } catch (e) {
+    if (seq !== detailSeq) return
     ElMessage.error('获取详情失败: ' + e.message)
     detailData.value = null
+  } finally {
+    if (seq === detailSeq) detailLoading.value = false
   }
-  detailLoading.value = false
 
+  if (seq !== detailSeq) return
   // 自动加载日志
-  fetchLogs()
+  fetchLogs(serviceName)
 }
 
-async function fetchLogs() {
-  if (!detailService.value) return
+let logsSeq = 0
+async function fetchLogs(name) {
+  const serviceName = typeof name === 'string' ? name : detailService.value?.name
+  if (!serviceName) return
+  const seq = ++logsSeq
   logsLoading.value = true
   try {
-    const res = await get(`/systemd/services/${detailService.value.name}/logs?lines=100`)
+    const res = await get(`/systemd/services/${serviceName}/logs?lines=100`)
+    if (seq !== logsSeq) return
     logsContent.value = res.logs || ''
   } catch (e) {
+    if (seq !== logsSeq) return
     logsContent.value = '获取日志失败: ' + e.message
+  } finally {
+    if (seq === logsSeq) logsLoading.value = false
   }
-  logsLoading.value = false
 }
 </script>
 

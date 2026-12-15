@@ -14,9 +14,15 @@ const DRIVE_DIR = path.join(__dirname, '..', '..', 'data', 'drive');
 
 // ── Multer setup ──
 
+function bodyDrivePath(req) {
+  const raw = req.body && req.body.path;
+  const value = Array.isArray(raw) ? raw[0] : raw;
+  return String(value || '/').replace(/\\/g, '/');
+}
+
 const storage = multer.diskStorage({
   destination: (req, file, cb) => {
-    const relPath = (req.body.path || '/').replace(/\\/g, '/');
+    const relPath = bodyDrivePath(req);
     const targetDir = resolveSafePath(relPath);
     if (!targetDir) return cb(new Error('Invalid path'));
     cb(null, targetDir);
@@ -24,12 +30,17 @@ const storage = multer.diskStorage({
   filename: (req, file, cb) => {
     let name;
     try {
-      name = sanitizeFilename(file.originalname);
+      let originalName = file.originalname;
+      if (/[^\x00-\x7f]/.test(originalName)) {
+        const decoded = Buffer.from(originalName, 'latin1').toString('utf8');
+        if (!decoded.includes('\uFFFD')) originalName = decoded;
+      }
+      name = sanitizeFilename(originalName);
     } catch (e) {
       // 文件名非法时中止上传，路由层返回 400 且不触发 WebDAV 同步
       return cb(e);
     }
-    const dest = resolveSafePath(req.body.path || '/');
+    const dest = resolveSafePath(bodyDrivePath(req));
     if (dest && fs.existsSync(path.join(dest, name))) {
       const ext = path.extname(name);
       const base = path.basename(name, ext);
@@ -167,7 +178,7 @@ router.get('/download-ticket', (req, res) => {
     if (!fs.existsSync(target)) return res.status(404).json({ error: '文件不存在' });
     if (fs.statSync(target).isDirectory()) return res.status(400).json({ error: '不支持下载文件夹' });
 
-    const ticket = signDownloadTicket(relPath);
+    const ticket = signDownloadTicket(relPath, 'drive');
     res.json({
       url: `/api/drive/download?path=${encodeURIComponent(relPath)}&ticket=${encodeURIComponent(ticket)}`
     });

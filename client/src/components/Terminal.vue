@@ -19,7 +19,7 @@
 </template>
 
 <script setup>
-import { ref, onMounted, onUnmounted } from 'vue'
+import { ref, onMounted, onUnmounted, nextTick } from 'vue'
 import { Terminal } from 'xterm'
 import { FitAddon } from 'xterm-addon-fit'
 import { Monitor, ArrowDown, ArrowUp } from '@element-plus/icons-vue'
@@ -43,14 +43,27 @@ async function getWsUrl() {
 }
 
 function sendResize() {
-  if (!fitAddon || !ws || ws.readyState !== WebSocket.OPEN) return
+  if (!fitAddon) return
   try {
-    fitAddon.fit()
+    if (!isCollapsed.value) fitAddon.fit()
     const dims = fitAddon.proposeDimensions()
-    if (dims && dims.cols > 5 && dims.rows > 5) {
+    if (dims && dims.cols > 5 && dims.rows > 5 && ws && ws.readyState === WebSocket.OPEN) {
       ws.send(JSON.stringify({ type: 'resize', cols: dims.cols, rows: dims.rows }))
     }
   } catch {}
+}
+
+function toggleCollapse() {
+  isCollapsed.value = !isCollapsed.value
+  if (!isCollapsed.value) {
+    nextTick(() => sendResize())
+  }
+}
+
+let resizeTimer = null
+function onWindowResize() {
+  if (resizeTimer) clearTimeout(resizeTimer)
+  resizeTimer = setTimeout(() => sendResize(), 150)
 }
 
 let connecting = false
@@ -74,6 +87,12 @@ async function connect() {
           term.write(msg.data)
         } else if (msg.type === 'exit') {
           connected.value = false
+          if (ws) {
+            ws.onclose = null
+            try { ws.close() } catch {}
+            ws = null
+          }
+          scheduleReconnect()
         }
       } catch {
         if (term) term.write(event.data)
@@ -136,6 +155,7 @@ function initTerminal() {
 }
 
 onMounted(() => {
+  window.addEventListener('resize', onWindowResize)
   // 等待所有字体加载完成后再初始化终端
   document.fonts.ready.then(() => {
     initTerminal()
@@ -144,6 +164,8 @@ onMounted(() => {
 
 onUnmounted(() => {
   disposed = true
+  window.removeEventListener('resize', onWindowResize)
+  if (resizeTimer) clearTimeout(resizeTimer)
   if (reconnectTimer) clearTimeout(reconnectTimer)
   if (ws) {
     ws.onclose = null

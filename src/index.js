@@ -12,6 +12,8 @@ function createApp() {
   app.set('trust proxy', 'loopback');
 
   app.use(cors());
+  // 在线编辑上限可配到 50MB，写入接口单独放宽 JSON 体积上限（需先通过鉴权）
+  app.use('/api/files/write', authMiddleware, express.json({ limit: '120mb' }));
   app.use(express.json({ limit: '2mb' }));
 
   // Request logging
@@ -94,6 +96,19 @@ function createApp() {
       return res.status(404).json({ error: '接口不存在' });
     }
     res.sendFile(path.join(publicDir, 'index.html'));
+  });
+
+  // 统一错误处理：JSON 解析失败/请求体过大也返回 JSON，避免前端解析 HTML 报错
+  app.use((err, req, res, next) => {
+    if (res.headersSent) return next(err);
+    if (err && err.type === 'entity.too.large') {
+      return res.status(413).json({ error: '请求体过大' });
+    }
+    if (err && (err.type === 'entity.parse.failed' || (err instanceof SyntaxError && err.status === 400))) {
+      return res.status(400).json({ error: '请求数据格式错误' });
+    }
+    logger.error('API', '未处理的请求错误', err);
+    res.status(500).json({ error: '服务器内部错误' });
   });
 
   return app;

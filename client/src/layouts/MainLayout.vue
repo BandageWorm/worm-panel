@@ -114,7 +114,8 @@ const activeMenu = computed(() => route.path)
 const currentTitle = computed(() => route.meta?.title || '仪表盘')
 
 function formatPercent(p) {
-  return p ? p + '%' : '--'
+  if (p === null || p === undefined || p === '') return '--'
+  return p + '%'
 }
 
 function updateTime() {

@@ -55,6 +55,7 @@ router.put('/:name', (req, res) => {
 router.delete('/:name', (req, res) => {
   try {
     notes.del(req.params.name);
+    sync.triggerBackup();
     res.json({ success: true });
   } catch (e) {
     logger.error('Notes', `删除笔记 ${req.params.name} 失败`, e);

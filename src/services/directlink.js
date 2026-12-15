@@ -17,13 +17,18 @@ function ensureDirs() {
   if (!fs.existsSync(INDEX_PATH)) fs.writeFileSync(INDEX_PATH, JSON.stringify({}, null, 2), 'utf8');
 }
 
+const hasOwn = (obj, key) => Object.prototype.hasOwnProperty.call(obj, key);
+
 // 读取整个 index（token -> meta 映射）
 function readIndex() {
   ensureDirs();
   try {
     const raw = fs.readFileSync(INDEX_PATH, 'utf8');
-    return JSON.parse(raw) || {};
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
   } catch {
+    // 文件损坏时先备份，避免后续写入覆盖掉原始数据
+    try { fs.copyFileSync(INDEX_PATH, `${INDEX_PATH}.corrupt-${Date.now()}`); } catch {}
     return {};
   }
 }
@@ -44,7 +49,7 @@ function generateToken() {
     for (let i = 0; i < TOKEN_LENGTH; i++) {
       token += TOKEN_CHARS[bytes[i] % TOKEN_CHARS.length];
     }
-  } while (index[token]);
+  } while (hasOwn(index, token));
   return token;
 }
 
@@ -89,13 +94,13 @@ function list() {
 // 获取单条记录
 function get(token) {
   const index = readIndex();
-  return index[token] || null;
+  return hasOwn(index, token) ? index[token] : null;
 }
 
 // 删除直链：移除物理文件与元信息记录
 function remove(token) {
   const index = readIndex();
-  if (!index[token]) return false;
+  if (!hasOwn(index, token)) return false;
   const fp = filePath(token);
   if (fs.existsSync(fp)) {
     try { fs.unlinkSync(fp); } catch { /* 忽略删除失败，仍移除记录 */ }

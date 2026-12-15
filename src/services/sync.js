@@ -302,9 +302,16 @@ async function restore() {
   const cfg = getCfg();
   const sync = cfg.sync || {};
   if (!sync.webdavUrl) throw new Error('未配置 WebDAV 连接');
-
-  await webdavExec(['sync', 'syncremote:worm-panel-backup/notes', NOTES_DIR], sync, SYNC_TIMEOUT);
-  return { success: true };
+  if (syncInProgress || driveSyncInProgress) {
+    throw new Error('正在同步中，请稍后');
+  }
+  syncInProgress = true;
+  try {
+    await webdavExec(['sync', 'syncremote:worm-panel-backup/notes', NOTES_DIR], sync, SYNC_TIMEOUT);
+    return { success: true };
+  } finally {
+    syncInProgress = false;
+  }
 }
 
 // ── Status ──
@@ -361,16 +368,13 @@ function triggerBackup() {
 // ── Drive sync ──
 
 let driveSyncInProgress = false;
+let driveSyncPending = false;
 
-async function syncDrive() {
+async function runDriveSync() {
   const cfg = getCfg();
   const syncCfg = cfg.sync || {};
   if (!syncCfg.webdavUrl) {
     logger.info('Drive', 'WebDAV 未连接，跳过同步');
-    return { skipped: true };
-  }
-  if (driveSyncInProgress) {
-    logger.info('Drive', '同步进行中，跳过');
     return { skipped: true };
   }
 
@@ -382,7 +386,6 @@ async function syncDrive() {
     size = counts.size;
   } catch { /* ignore */ }
 
-  driveSyncInProgress = true;
   const startTime = new Date();
   let status = 'ok';
   let errMsg = null;
@@ -398,8 +401,6 @@ async function syncDrive() {
     errRaw = e.message;
     errMsg = friendlyError(e.message);
     logger.error('Drive', '同步失败', e);
-  } finally {
-    driveSyncInProgress = false;
   }
 
   // Record history
@@ -407,10 +408,38 @@ async function syncDrive() {
   addHistoryRecord(record);
   const updatedCfg = getCfg();
   const s = updatedCfg.sync || {};
-  updatedCfg.sync = { ...s, lastSync: startTime.toISOString(), lastStatus: status };
+  // 备份盘同步使用独立状态字段，避免覆盖笔记备份的 lastStatus 导致告警误恢复
+  updatedCfg.sync = { ...s, driveLastSync: startTime.toISOString(), driveLastStatus: status };
   config.save(updatedCfg);
 
   return { success: status === 'ok', files, size };
+}
+
+async function syncDrive() {
+  const cfg = getCfg();
+  const syncCfg = cfg.sync || {};
+  if (!syncCfg.webdavUrl) {
+    logger.info('Drive', 'WebDAV 未连接，跳过同步');
+    return { skipped: true };
+  }
+  if (driveSyncInProgress) {
+    // 同步期间的新变更不直接丢弃，当前同步结束后再补跑一次
+    driveSyncPending = true;
+    logger.info('Drive', '同步进行中，稍后补同步');
+    return { skipped: true };
+  }
+
+  driveSyncInProgress = true;
+  let result = { success: true };
+  try {
+    do {
+      driveSyncPending = false;
+      result = await runDriveSync();
+    } while (driveSyncPending);
+  } finally {
+    driveSyncInProgress = false;
+  }
+  return result;
 }
 
 function countDirSync(dirPath) {

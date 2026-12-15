@@ -18,9 +18,10 @@ function sanitizeName(name) {
 
 function resolvePath(name) {
   const safe = sanitizeName(name);
+  const base = path.resolve(NOTES_DIR);
   const filePath = path.resolve(NOTES_DIR, safe);
-  // Double-check we're still inside NOTES_DIR
-  if (!filePath.startsWith(path.resolve(NOTES_DIR))) {
+  // Double-check we're still inside NOTES_DIR（带分隔符比较，避免同前缀目录越界）
+  if (filePath === base || !filePath.startsWith(base + path.sep)) {
     throw new Error('非法的文件名');
   }
   return filePath;

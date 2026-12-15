@@ -97,7 +97,7 @@
             multiple
             :show-file-list="false"
             :on-success="handleDriveUploadSuccess"
-            :on-error="(e) => ElMessage.error('上传失败: ' + (e.message || e))"
+            :on-error="handleDriveUploadError"
             :before-upload="() => { uploading = true; return true; }"
           >
             <el-icon class="upload-icon" :class="{ 'is-dragover': dragOver }"><Upload /></el-icon>
@@ -181,7 +181,7 @@
       <el-dialog v-model="newFolderVisible" title="新建文件夹" width="360px">
         <el-form @submit.prevent="createFolder">
           <el-form-item label="文件夹名称">
-            <el-input v-model="newFolderName" ref="newFolderInput" placeholder="输入文件夹名称" @keyup.enter="createFolder" />
+            <el-input v-model="newFolderName" class="new-folder-input" ref="newFolderInput" placeholder="输入文件夹名称" @keyup.enter="createFolder" />
           </el-form-item>
         </el-form>
         <template #footer>
@@ -461,7 +461,11 @@ async function handleBackup() {
   backingUp.value = true
   try {
     const res = await post('/sync/backup')
-    ElMessage.success(`备份完成: ${res.files} 个文件, ${formatBytes(res.size)}`)
+    if (res.status === 'fail' || res.error) {
+      ElMessage.error(`备份失败: ${res.error || '未知错误'}`)
+    } else {
+      ElMessage.success(`备份完成: ${res.files} 个文件, ${formatBytes(res.size)}`)
+    }
     await fetchStatus()
     await fetchHistory()
   } catch (e) {
@@ -478,11 +482,15 @@ async function handleRestore() {
       '恢复确认',
       { confirmButtonText: '确定恢复', cancelButtonText: '取消', type: 'warning' }
     )
-    restoring.value = true
+  } catch {
+    return
+  }
+  restoring.value = true
+  try {
     await post('/sync/restore')
     ElMessage.success('恢复完成')
-  } catch {
-    // cancelled
+  } catch (e) {
+    ElMessage.error(e.message || '恢复失败')
   } finally {
     restoring.value = false
   }
@@ -495,11 +503,15 @@ async function handleDisconnect() {
       '断开确认',
       { confirmButtonText: '确定断开', cancelButtonText: '取消', type: 'warning' }
     )
+  } catch {
+    return
+  }
+  try {
     await post('/sync/disconnect')
     ElMessage.success('已断开连接')
     connected.value = false
-  } catch {
-    // cancelled
+  } catch (e) {
+    ElMessage.error(e.message || '断开失败')
   }
 }
 
@@ -524,10 +536,16 @@ async function fetchDriveList() {
 }
 
 function handleDriveUploadSuccess() {
+  uploading.value = false
   ElMessage.success('上传完成')
   fetchDriveList()
   // 延迟刷新历史，等异步同步完成写入记录
   setTimeout(() => fetchHistory(), 1500)
+}
+
+function handleDriveUploadError(e) {
+  uploading.value = false
+  ElMessage.error('上传失败: ' + (e?.message || e))
 }
 
 async function handleDownload(row) {
@@ -541,23 +559,37 @@ async function handleDownload(row) {
 }
 
 async function handleDelete(row) {
+  const fullPath = drivePath.value === '/' ? '/' + row.name : drivePath.value + '/' + row.name
+  const msg = row.type === 'dir' ? `确定删除文件夹「${row.name}」及其所有内容？` : `确定删除文件「${row.name}」？`
   try {
-    const fullPath = drivePath.value === '/' ? '/' + row.name : drivePath.value + '/' + row.name
-    const msg = row.type === 'dir' ? `确定删除文件夹「${row.name}」及其所有内容？` : `确定删除文件「${row.name}」？`
     await ElMessageBox.confirm(msg, '删除确认', {
       confirmButtonText: '确定删除',
       cancelButtonText: '取消',
       type: 'warning'
     })
-    await fetch('/api/drive/', {
+  } catch {
+    return
+  }
+  try {
+    const token = localStorage.getItem('token')
+    const res = await fetch('/api/drive/', {
       method: 'DELETE',
-      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + (localStorage.getItem('token') || '') },
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + (token || '') },
       body: JSON.stringify({ path: fullPath })
     })
+    if (res.status === 401) {
+      localStorage.removeItem('token')
+      if (window.location.hash !== '#/login') window.location.hash = '#/login'
+      throw new Error('登录已过期')
+    }
+    if (!res.ok) {
+      const data = await res.json().catch(() => ({}))
+      throw new Error(data.error || '删除失败')
+    }
     ElMessage.success('删除成功')
     fetchDriveList()
-  } catch {
-    // cancelled or error
+  } catch (e) {
+    ElMessage.error(e.message || '删除失败')
   }
 }
 
@@ -570,21 +602,25 @@ function startRename(row) {
   })
 }
 
+let renaming = false
 async function submitRename(oldName) {
+  if (renaming || editingName.value !== oldName) return
   const newName = renameValue.value.trim()
   if (!newName || newName === oldName) {
     editingName.value = null
     return
   }
+  renaming = true
   try {
+    const token = localStorage.getItem('token')
     const fullPath = drivePath.value === '/' ? '/' + oldName : drivePath.value + '/' + oldName
     const res = await fetch('/api/drive/rename', {
       method: 'PUT',
-      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + (localStorage.getItem('token') || '') },
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + (token || '') },
       body: JSON.stringify({ path: fullPath, newName })
     })
     if (!res.ok) {
-      const data = await res.json()
+      const data = await res.json().catch(() => ({}))
       throw new Error(data.error || '重命名失败')
     }
     ElMessage.success('重命名成功')
@@ -592,6 +628,8 @@ async function submitRename(oldName) {
     fetchDriveList()
   } catch (e) {
     ElMessage.error(e.message)
+  } finally {
+    renaming = false
   }
 }
 

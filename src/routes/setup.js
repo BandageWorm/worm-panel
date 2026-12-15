@@ -1,7 +1,7 @@
 const { Router } = require('express');
 const { hashPassword } = require('../utils/crypto');
 const config = require('../services/config');
-const { validateSetupToken, clearSetupToken } = require('../services/setup');
+const { validateSetupToken } = require('../services/setup');
 const logger = require('../utils/logger');
 const nginx = require('../services/nginx');
 
@@ -25,6 +25,11 @@ router.post('/setup', async (req, res) => {
       return res.status(400).json({ error: '密码至少6位' });
     }
 
+    const cfg = config.load();
+    if (cfg.initialized) {
+      return res.status(403).json({ error: '面板已完成初始化' });
+    }
+
     if (!validateSetupToken(token)) {
       return res.status(403).json({ error: '设置 Token 无效' });
     }
@@ -40,29 +45,42 @@ router.post('/setup', async (req, res) => {
       }
     }
 
-    const cfg = config.load();
-    cfg.passwordHash = await hashPassword(password);
-    cfg.initialized = true;
+    const passwordHash = await hashPassword(password);
+    // 异步哈希期间配置可能被其他请求更新，重新读取后再写入
+    const latest = config.load();
+    latest.passwordHash = passwordHash;
+    latest.initialized = true;
+    latest.setupToken = null;
 
     if (domain) {
-      cfg.domain = domain;
-      cfg.mode = 'proxy';
+      latest.domain = domain;
+      latest.mode = 'proxy';
     }
     if (port) {
-      cfg.port = parseInt(port, 10);
+      latest.port = parseInt(port, 10);
     }
 
-    clearSetupToken();
-    config.save(cfg);
+    config.save(latest);
 
+    if (latest.mode === 'proxy' && latest.domain) {
+      try {
+        nginx.writeSelfConfig();
+        await nginx.reloadIfValid();
+      } catch (e) {
+        logger.warn('Setup', `写入 nginx 配置失败: ${e.message}`);
+      }
+    }
+
+    const needRestart = latest.mode !== cfg.mode || latest.port !== cfg.port;
     res.json({
       success: true,
-      mode: cfg.mode,
-      port: cfg.port,
-      domain: cfg.domain,
+      mode: latest.mode,
+      port: latest.port,
+      domain: latest.domain,
+      needsRestart: needRestart,
       message: domain
-        ? `面板已配置完成，请通过 https://${domain} 访问`
-        : `面板已配置完成，请通过 https://${cfg.mode === 'proxy' ? '127.0.0.1' : '服务器IP'}:${cfg.port} 访问`
+        ? `面板已配置完成，请通过 https://${domain} 访问${needRestart ? '（配置变更将在重启面板后生效）' : ''}`
+        : `面板已配置完成，请通过 https://${latest.mode === 'proxy' ? '127.0.0.1' : '服务器IP'}:${latest.port} 访问${needRestart ? '（配置变更将在重启面板后生效）' : ''}`
     });
   } catch (err) {
     logger.error('Setup', '初始化设置失败', err);

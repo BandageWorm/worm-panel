@@ -3,6 +3,7 @@ const path = require('path');
 const { execFile, exec } = require('child_process');
 const { promisify } = require('util');
 const nginx = require('./nginx');
+const config = require('./config');
 
 const execFileAsync = promisify(execFile);
 const execAsync = promisify(exec);
@@ -16,8 +17,8 @@ function validateDomain(domain) {
   if (!domain || typeof domain !== 'string') {
     throw new Error('域名不能为空');
   }
-  // 合法域名字符：字母、数字、-、.、* (通配符)
-  if (!/^[a-zA-Z0-9.*\-]+$/.test(domain)) {
+  // 合法域名字符：字母、数字、-、.、* (通配符)；禁止 .. 与前导连字符
+  if (!/^(?=.{1,253}$)(\*\.)?[a-zA-Z0-9](?:[a-zA-Z0-9-]*[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]*[a-zA-Z0-9])?)*$/.test(domain)) {
     throw new Error('域名格式不合法');
   }
 }
@@ -98,24 +99,25 @@ function listCerts() {
 
     let expireDate = null;
     let issuedDate = null;
+    let meta = '';
 
     if (fs.existsSync(metaFile)) {
-      const meta = fs.readFileSync(metaFile, 'utf8');
-      const expireMatch = meta.match(/Le_NextRenewTimeStr\s*=\s*['"]?(.+?)['"]?\s*$/m);
-      if (expireMatch) expireDate = expireMatch[1].trim();
+      meta = fs.readFileSync(metaFile, 'utf8');
       const issuedMatch = meta.match(/Le_IssueDate\s*=\s*['"]?(.+?)['"]?\s*$/m);
       if (issuedMatch) issuedDate = issuedMatch[1].trim();
     }
 
-    // If no expire from meta, read cert directly (async not needed here, called rarely)
-    if (!expireDate) {
-      try {
-        const { stdout } = require('child_process').spawnSync('openssl', [
-          'x509', '-enddate', '-noout', '-in', fullchainPath
-        ], { encoding: 'utf8' });
-        const match = (stdout || '').match(/notAfter=(.+)/);
-        if (match) expireDate = match[1].trim();
-      } catch {}
+    // 优先从证书本身读取真实到期时间（Le_NextRenewTimeStr 是下次续期时间，不是到期时间）
+    try {
+      const { stdout } = require('child_process').spawnSync('openssl', [
+        'x509', '-enddate', '-noout', '-in', fullchainPath
+      ], { encoding: 'utf8' });
+      const match = (stdout || '').match(/notAfter=(.+)/);
+      if (match) expireDate = match[1].trim();
+    } catch {}
+    if (!expireDate && meta) {
+      const expireMatch = meta.match(/Le_NextRenewTimeStr\s*=\s*['"]?(.+?)['"]?\s*$/m);
+      if (expireMatch) expireDate = expireMatch[1].trim();
     }
 
     certs.push({
@@ -151,12 +153,18 @@ async function issueCert(domain) {
   }
 
   let out;
+  const preCert = getCertInfo(domain);
+  const beforeMtime = preCert && fs.existsSync(preCert.certPath) ? fs.statSync(preCert.certPath).mtimeMs : null;
   try {
     out = await acmeExec(args);
   } catch (e) {
     // acme.sh 可能因各种警告退出非零码，但证书实际已签发
     const cert = getCertInfo(domain);
-    if (cert) {
+    const certUpdated = cert && (
+      !preCert ||
+      (fs.existsSync(cert.certPath) && fs.statSync(cert.certPath).mtimeMs !== beforeMtime)
+    );
+    if (certUpdated) {
       return { success: true, message: '证书已存在: ' + (e.message || '').trim() };
     }
     throw e;
@@ -196,14 +204,20 @@ async function renewCert(domain) {
   }
 
   // Reload nginx after renewal
-  try { await nginx.reload(); } catch {}
-  return { success: true, message: '证书续期成功' };
+  const reloaded = await nginx.reload();
+  return {
+    success: true,
+    message: reloaded.success ? '证书续期成功' : `证书已续期，但 Nginx 重载失败: ${reloaded.message}`
+  };
 }
 
 async function renewAllCerts() {
   const out = await acmeExec(['--renew-all', '--server', 'letsencrypt']);
-  try { await nginx.reload(); } catch {}
-  return { success: true, message: out.trim() };
+  const reloaded = await nginx.reload();
+  return {
+    success: true,
+    message: reloaded.success ? out.trim() : `${out.trim()}\n（Nginx 重载失败: ${reloaded.message}）`
+  };
 }
 
 async function deleteCert(domain) {
@@ -220,6 +234,25 @@ async function deleteCert(domain) {
   if (items.length === 0) {
     const err = new Error(`证书 ${domain} 未找到`);
     err.status = 404;
+    throw err;
+  }
+
+  // 检查是否有 nginx 站点仍引用该证书，避免删除后 nginx -t / reload 永久失败
+  const dirPaths = items.map(item => path.join(certsDir, item));
+  let referenced = [];
+  try {
+    referenced = nginx.listSites().filter(site => {
+      try {
+        const content = nginx.getSite(site.name) || '';
+        return dirPaths.some(p => content.includes(p));
+      } catch {
+        return false;
+      }
+    }).map(site => site.name);
+  } catch {}
+  if (referenced.length > 0) {
+    const err = new Error(`证书正被 Nginx 站点配置引用（${referenced.join(', ')}），请先修改或删除对应站点配置`);
+    err.status = 409;
     throw err;
   }
 
@@ -256,9 +289,11 @@ async function applyToNginx(domain, targetPort) {
 
   // Generate SSL nginx config
   // http2 + 压缩 + TLS 会话复用：否则 1MB 级的 JS 会以未压缩形式逐个串行下载，首屏极慢
+  const uploadMaxSize = Number(config.getSettings().uploadMaxSize) || 500;
   const sslConfig = `server {
     listen 443 ssl http2;
     server_name ${domain};
+    client_max_body_size ${uploadMaxSize}M;
 
     ssl_certificate     ${cert.certPath};
     ssl_certificate_key ${cert.keyPath};

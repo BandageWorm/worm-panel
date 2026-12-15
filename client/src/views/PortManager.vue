@@ -200,12 +200,17 @@ watch(autoRefresh, () => {
   startTimer()
 })
 
+let disposed = false
 onMounted(async () => {
   await refresh()
+  if (disposed) return
   startTimer()
 })
 
-onUnmounted(stopTimer)
+onUnmounted(() => {
+  disposed = true
+  stopTimer()
+})
 </script>
 
 <style scoped>

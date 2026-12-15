@@ -61,7 +61,7 @@
     <el-empty v-if="!loading && items.length === 0" description="暂无直链，点击上传文件生成" :image-size="60" />
 
     <!-- 上传弹窗 -->
-    <el-dialog v-model="showUpload" title="上传文件生成直链" width="440px">
+    <el-dialog v-model="showUpload" title="上传文件生成直链" width="440px" @close="closeUpload">
       <el-form label-width="80px">
         <el-form-item label="选择文件">
           <el-upload
@@ -190,11 +190,15 @@ async function copyMd5(md5) {
 async function handleDelete(row) {
   try {
     await ElMessageBox.confirm(`确定删除直链「${row.originalName}」？删除后链接立即失效。`, '确认删除', { type: 'warning' })
+  } catch {
+    return
+  }
+  try {
     await deleteDirectLink(row.token)
     ElMessage.success('已删除')
     await fetchList()
   } catch (e) {
-    if (e !== 'cancel') ElMessage.error(e.message)
+    ElMessage.error(e.message || '删除失败')
   }
 }
 

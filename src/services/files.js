@@ -10,12 +10,12 @@ const execFileAsync = promisify(execFile);
 const BLOCKED_PREFIXES = ['/proc', '/sys', '/dev'];
 
 function safeResolve(basePath) {
-  // Resolve to absolute path and prevent directory traversal
-  const resolved = path.resolve(basePath);
-  // Allow only paths under root
-  if (!resolved.startsWith('/')) {
+  // 只允许绝对路径，禁止相对路径被按进程 cwd 解析
+  if (typeof basePath !== 'string' || !path.isAbsolute(basePath)) {
     throw new Error('只允许绝对路径');
   }
+  // Resolve to absolute path and prevent directory traversal
+  const resolved = path.resolve(basePath);
   // Block sensitive system paths
   for (const prefix of BLOCKED_PREFIXES) {
     if (resolved === prefix || resolved.startsWith(prefix + '/')) {
@@ -229,6 +229,12 @@ function rename(itemPath, newName) {
 // - dest 不存在 → 视为要移入的（新）目录，自动创建后目标 = dest/basename(src)
 function resolveDest(srcResolved, dest) {
   const destDir = safeResolve(dest);
+  const srcNorm = path.resolve(srcResolved);
+  const destNorm = path.resolve(destDir);
+  // 目录不能复制/移动到自身或子目录内，避免递归嵌套
+  if (fs.statSync(srcNorm).isDirectory() && (destNorm === srcNorm || destNorm.startsWith(srcNorm + path.sep))) {
+    throw new Error('不能复制或移动到自身或子目录');
+  }
   if (fs.existsSync(destDir)) {
     if (!fs.statSync(destDir).isDirectory()) {
       throw new Error('目标已存在且不是目录');
@@ -400,8 +406,9 @@ async function compress(itemPath, format, dest) {
   let cmd, args, outPath, needCmd;
   if (format === 'tar.gz') {
     outPath = dest ? safeResolve(dest) : safeResolve(path.join(parent, base + '.tar.gz'));
-    cmd = 'tar'; args = ['-czf', outPath, '-C', parent, base]; needCmd = 'tar';
+    cmd = 'tar'; args = ['-czf', outPath, '-C', parent, '--', base]; needCmd = 'tar';
   } else if (format === 'zip') {
+    if (base.startsWith('-')) throw new Error('不支持压缩以 - 开头的文件或目录');
     outPath = dest ? safeResolve(dest) : safeResolve(path.join(parent, base + '.zip'));
     cmd = 'zip'; args = ['-r', outPath, base]; needCmd = 'zip';
   } else {
@@ -463,9 +470,10 @@ async function batchCompress(paths, format, dest) {
   outPath = dedupePath(outPath);
 
   if (format === 'tar.gz') {
-    cmd = 'tar'; args = ['-czf', outPath, '-C', parent, ...names];
+    cmd = 'tar'; args = ['-czf', outPath, '-C', parent, '--', ...names];
     await sysExec(cmd, args);
   } else {
+    if (names.some(n => n.startsWith('-'))) throw new Error('不支持压缩以 - 开头的文件或目录');
     cmd = 'zip'; args = ['-r', outPath, ...names];
     await sysExec(cmd, args, { cwd: parent });
   }

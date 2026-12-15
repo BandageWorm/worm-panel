@@ -47,9 +47,13 @@ const error = ref('')
 const success = ref('')
 
 onMounted(async () => {
-  const status = await get('/setup/status')
-  if (status.initialized) {
-    router.push('/login')
+  try {
+    const status = await get('/setup/status')
+    if (status.initialized) {
+      router.push('/login')
+    }
+  } catch (e) {
+    error.value = e.message || '无法连接面板服务'
   }
 })
 

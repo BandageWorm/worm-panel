@@ -58,7 +58,7 @@
       @row-dblclick="handleRowDblclick" @sort-change="handleSortChange" @selection-change="handleSelectionChange"
       row-key="name" style="width:100%">
       <el-table-column type="selection" width="40" :selectable="() => true" />
-      <el-table-column label="名称" min-width="240" sortable="custom">
+      <el-table-column prop="name" label="名称" min-width="240" sortable="custom">
         <template #default="{ row }">
           <div class="file-cell">
             <el-icon v-if="row.type === 'dir'" class="dir-icon"><Folder /></el-icon>
@@ -73,7 +73,7 @@
           <span v-else style="color:#909399">--</span>
         </template>
       </el-table-column>
-      <el-table-column label="修改时间" width="150" sortable="custom">
+      <el-table-column prop="modifiedAt" label="修改时间" width="150" sortable="custom">
         <template #default="{ row }">
           {{ formatTime(row.modifiedAt) }}
         </template>
@@ -179,7 +179,7 @@
         <el-form-item label="目标路径">
           <el-input v-model="transferDest" placeholder="输入目标目录（不存在会自动创建）" />
         </el-form-item>
-        <div class="fb-hint">默认填当前目录，可修改为其它绝对路径</div>
+        <div class="fb-hint">目标为目录路径（不存在会自动创建），不能移动到当前目录</div>
       </el-form>
       <template #footer>
         <el-button @click="showTransfer = false">取消</el-button>
@@ -283,7 +283,7 @@
       </div>
       <template #footer>
         <el-button @click="showEditor = false">取消</el-button>
-        <el-button type="primary" @click="handleEditorSave" :loading="editorSaving" :disabled="!!editorError">保存</el-button>
+        <el-button type="primary" @click="handleEditorSave" :loading="editorSaving" :disabled="!!editorError || editorLoading">保存</el-button>
       </template>
     </el-dialog>
   </div>
@@ -368,15 +368,15 @@ function getLanguageExt(filename) {
 
 // 列表加载收敛到 useAsyncData：loading + 失败提示 + 复位
 const { loading, data: files, load: loadFiles } = useAsyncData(
-  () => get(`/files?path=${encodeURIComponent(currentPath.value)}`),
+  (path = currentPath.value) => get(`/files?path=${encodeURIComponent(path)}`),
   { initial: [] }
 )
 const opLoading = ref(false)
 
 // 列表刷新后清空选择，避免选中项指向已失效的节点
-async function fetchFiles() {
-  const result = await loadFiles()
-  clearSelection()
+async function fetchFiles(path = currentPath.value) {
+  const result = await loadFiles(path)
+  if (result !== undefined) clearSelection()
   return result
 }
 
@@ -424,6 +424,7 @@ const editorPath = ref('')
 const editorContent = ref('')
 const editorError = ref('')
 const editorExtensions = shallowRef([])
+let editorSeq = 0
 
 const breadcrumbs = computed(() => {
   const parts = currentPath.value.split('/').filter(Boolean)
@@ -484,10 +485,12 @@ function joinPath(name) {
 }
 
 
-function navigateTo(path) {
+async function navigateTo(path) {
+  const result = await loadFiles(path)
+  if (result === undefined) return
   currentPath.value = path
   searchKeyword.value = ''
-  fetchFiles()
+  clearSelection()
 }
 
 function handleRowDblclick(row) {
@@ -526,14 +529,14 @@ async function handleDelete(row) {
     ElMessage.success('已删除')
     await fetchFiles()
   } catch (e) {
-    if (e !== 'cancel') ElMessage.error(e.message)
+    if (e !== 'cancel' && e !== 'close') ElMessage.error(e?.message || '删除失败')
   }
 }
 
 function handleRowCommand(cmd, row) {
   activeRow.value = row
   if (cmd === 'rename') { renameValue.value = row.name; showRename.value = true }
-  else if (cmd === 'move') { transferMode.value = 'move'; transferDest.value = currentPath.value; showTransfer.value = true }
+  else if (cmd === 'move') { transferMode.value = 'move'; transferDest.value = ''; showTransfer.value = true }
   else if (cmd === 'copy') { transferMode.value = 'copy'; transferDest.value = currentPath.value; showTransfer.value = true }
   else if (cmd === 'compress') { compressFormat.value = 'tar.gz'; showCompress.value = true }
   else if (cmd === 'extract') { extractDest.value = currentPath.value; showExtract.value = true }
@@ -671,12 +674,12 @@ async function handleBatchDelete() {
     reportBatch(res.results, '删除')
     await fetchFiles()
   } catch (e) {
-    if (e !== 'cancel') ElMessage.error(e.message)
+    if (e !== 'cancel' && e !== 'close') ElMessage.error(e?.message || '删除失败')
   }
 }
 
 function openBatchMove() {
-  batchMoveDest.value = currentPath.value
+  batchMoveDest.value = ''
   showBatchMove.value = true
 }
 
@@ -739,6 +742,7 @@ function handleUploadError(err) {
 
 async function handleEdit(row) {
   const filePath = joinPath(row.name)
+  const seq = ++editorSeq
   editorPath.value = filePath
   editorContent.value = ''
   editorError.value = ''
@@ -749,15 +753,18 @@ async function handleEdit(row) {
     const lang = getLanguageExt(row.name)
     editorExtensions.value = lang ? [lang(), oneDark] : [oneDark]
     const result = await get(`/files/read?path=${encodeURIComponent(filePath)}`)
+    if (seq !== editorSeq) return
     editorContent.value = result.content
   } catch (e) {
+    if (seq !== editorSeq) return
     editorError.value = e.message
   } finally {
-    editorLoading.value = false
+    if (seq === editorSeq) editorLoading.value = false
   }
 }
 
 async function handleEditorSave() {
+  if (editorSaving.value || editorLoading.value || editorError.value || !editorPath.value) return
   editorSaving.value = true
   try {
     await put('/files/write', { path: editorPath.value, content: editorContent.value })
@@ -771,6 +778,8 @@ async function handleEditorSave() {
 }
 
 function handleEditorClose() {
+  editorSeq++
+  editorLoading.value = false
   showEditor.value = false
   editorContent.value = ''
   editorError.value = ''
@@ -794,14 +803,12 @@ function togglePathInput() {
 async function handlePathInputEnter() {
   const path = pathInputValue.value.trim()
   if (!path) return
-  try {
-    await get(`/files?path=${encodeURIComponent(path)}`)
-    currentPath.value = path
-    await fetchFiles()
-    pathInputMode.value = false
-  } catch (e) {
-    ElMessage.error('路径不存在')
-  }
+  const result = await loadFiles(path)
+  if (result === undefined) return
+  currentPath.value = path
+  searchKeyword.value = ''
+  clearSelection()
+  pathInputMode.value = false
 }
 
 async function copyPath() {

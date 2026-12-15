@@ -22,8 +22,12 @@ router.post('/install', async (req, res) => {
 });
 
 router.get('/certs', (req, res) => {
-  const certs = acme.listCerts();
-  res.json(certs);
+  try {
+    res.json(acme.listCerts());
+  } catch (e) {
+    logger.error('SSL', '读取证书列表失败', e);
+    res.status(500).json({ error: e.message });
+  }
 });
 
 router.post('/issue', async (req, res) => {

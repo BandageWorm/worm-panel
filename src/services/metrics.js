@@ -32,7 +32,7 @@ function ensureDir() {
 }
 
 function resolveRange(range) {
-  return RANGES[range] || null;
+  return Object.prototype.hasOwnProperty.call(RANGES, range) ? RANGES[range] : null;
 }
 
 function retentionMax() {
@@ -157,16 +157,23 @@ async function sample() {
   return point;
 }
 
+let ticking = false;
 async function tick() {
+  if (ticking) return;
+  ticking = true;
   try {
-    await sample();
-  } catch (err) {
-    // 单次采样失败不影响后续
-    logger.warn('Metrics', '采样失败：' + (err.message || err));
-  }
+    try {
+      await sample();
+    } catch (err) {
+      // 单次采样失败不影响后续
+      logger.warn('Metrics', '采样失败：' + (err.message || err));
+    }
 
-  ticks += 1;
-  if (ticks % PERSIST_EVERY === 0) save();
+    ticks += 1;
+    if (ticks % PERSIST_EVERY === 0) save();
+  } finally {
+    ticking = false;
+  }
 }
 
 function start() {
@@ -191,7 +198,7 @@ function getLatest() {
 }
 
 function query(range) {
-  const span = RANGES[range];
+  const span = resolveRange(range);
   if (!span) return null;
   const since = Date.now() - span;
   let source = range === '1h' ? detail : agg;

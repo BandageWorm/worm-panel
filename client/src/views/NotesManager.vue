@@ -105,14 +105,22 @@ async function fetchNotes() {
   } catch {}
 }
 
+let noteSeq = 0
+
 async function openNote(note) {
+  const seq = ++noteSeq
   currentNote.value = note.name
+  editorContent.value = ''
   previewMode.value = true
   try {
-    const res = await get(`/notes/${note.name}`)
+    const res = await get(`/notes/${encodeURIComponent(note.name)}`)
+    if (seq !== noteSeq) return
     editorContent.value = res.content
   } catch (e) {
+    if (seq !== noteSeq) return
     ElMessage.error(e.message)
+    currentNote.value = ''
+    editorContent.value = ''
   }
 }
 
@@ -125,20 +133,21 @@ async function confirmNew() {
   if (!newNoteName.value) return
   const name = newNoteName.value.endsWith('.md') ? newNoteName.value : newNoteName.value + '.md'
   try {
-    await post('/notes', { name, content: `# ${newNoteName.value}\n\n` })
+    const res = await post('/notes', { name, content: `# ${newNoteName.value}\n\n` })
     showNewDialog.value = false
     ElMessage.success('笔记已创建')
     await fetchNotes()
-    openNote({ name })
+    openNote({ name: res.name || name })
   } catch (e) {
     ElMessage.error(e.message)
   }
 }
 
 async function handleSave() {
+  if (!currentNote.value || saving.value) return
   saving.value = true
   try {
-    await put(`/notes/${currentNote.value}`, { content: editorContent.value })
+    await put(`/notes/${encodeURIComponent(currentNote.value)}`, { content: editorContent.value })
     ElMessage.success('已保存')
     await fetchNotes()
   } catch (e) {
@@ -148,14 +157,23 @@ async function handleSave() {
 }
 
 async function handleDelete() {
+  const name = currentNote.value
+  if (!name) return
   try {
-    await ElMessageBox.confirm(`确定要删除 ${currentNote.value}？`, '确认删除', { type: 'warning' })
-    await del(`/notes/${currentNote.value}`)
+    await ElMessageBox.confirm(`确定要删除 ${name}？`, '确认删除', { type: 'warning' })
+  } catch {
+    return
+  }
+  try {
+    await del(`/notes/${encodeURIComponent(name)}`)
     ElMessage.success('已删除')
+    noteSeq++
     currentNote.value = ''
     editorContent.value = ''
     await fetchNotes()
-  } catch {}
+  } catch (e) {
+    ElMessage.error(e.message)
+  }
 }
 
 function handleExport() {
@@ -178,25 +196,31 @@ async function handleImport(e) {
   const file = e.target.files?.[0]
   if (!file) return
   const name = file.name.endsWith('.md') ? file.name : file.name + '.md'
-  const content = await file.text()
+  try {
+    const content = await file.text()
 
-  // 如果同名笔记已存在，确认后覆盖
-  const exists = notes.value.find(n => n.name === name)
-  if (exists) {
-    try {
-      await ElMessageBox.confirm(`笔记「${name.replace(/\.md$/, '')}」已存在，是否覆盖？`, '确认导入', { type: 'warning' })
-    } catch {
-      return
+    // 如果同名笔记已存在，确认后覆盖
+    const exists = notes.value.find(n => n.name === name)
+    let finalName = name
+    if (exists) {
+      try {
+        await ElMessageBox.confirm(`笔记「${name.replace(/\.md$/, '')}」已存在，是否覆盖？`, '确认导入', { type: 'warning' })
+      } catch {
+        return
+      }
+      await put(`/notes/${encodeURIComponent(name)}`, { content })
+      ElMessage.success('导入成功')
+    } else {
+      const res = await post('/notes', { name, content })
+      finalName = res.name || name
+      ElMessage.success('导入成功')
     }
-    await put(`/notes/${name}`, { content })
-    ElMessage.success('导入成功')
-  } else {
-    await post('/notes', { name, content })
-    ElMessage.success('导入成功')
-  }
 
-  await fetchNotes()
-  openNote({ name })
+    await fetchNotes()
+    openNote({ name: finalName })
+  } catch (err) {
+    ElMessage.error(err.message || '导入失败')
+  }
 }
 </script>
 

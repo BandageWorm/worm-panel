@@ -15,8 +15,11 @@ router.get('/status', async (req, res) => {
 });
 
 router.get('/sites', (req, res) => {
-  const sites = nginx.listSites();
-  res.json(sites);
+  try {
+    res.json(nginx.listSites());
+  } catch (e) {
+    res.status(500).json({ error: e.message });
+  }
 });
 
 router.get('/sites/:name', (req, res) => {

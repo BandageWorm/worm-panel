@@ -379,7 +379,6 @@ async function checkCertRule() {
   if (!rule || !rule.enabled) return;
 
   const certs = readCerts();
-  if (certs.length === 0) return;
 
   const seen = new Set();
   for (const cert of certs) {
@@ -401,7 +400,10 @@ async function checkCertRule() {
   for (const key of Object.keys(state)) {
     if (!key.startsWith('certExpiry:')) continue;
     const domain = key.slice('certExpiry:'.length);
-    if (!seen.has(domain)) delete state[key];
+    if (!seen.has(domain)) {
+      delete state[key];
+      dirty = true;
+    }
   }
 }
 
@@ -435,7 +437,14 @@ async function checkBackupRule() {
 
   const cfg = config.load();
   const syncCfg = cfg.sync || {};
-  if (!syncCfg.webdavUrl) return;
+  if (!syncCfg.webdavUrl) {
+    // 断开云备份后清理残留的告警状态
+    if (state['backup:sync'] && state['backup:sync'].status !== 'ok') {
+      delete state['backup:sync'];
+      dirty = true;
+    }
+    return;
+  }
 
   const hit = syncCfg.lastStatus === 'fail';
   const message = hit

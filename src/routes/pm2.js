@@ -57,7 +57,7 @@ router.post('/reload/:name', async (req, res) => {
 
 router.get('/logs/:name', (req, res) => {
   try {
-    const lines = parseInt(req.query.lines) || 200;
+    const lines = Math.min(2000, Math.max(1, parseInt(req.query.lines, 10) || 200));
     const logs = pm2.getLogs(req.params.name, lines);
     res.json({ logs });
   } catch (e) {
@@ -102,6 +102,11 @@ router.put('/processes/:name', async (req, res) => {
     await pm2.updateProcess(req.params.name, {
       script, args, cwd, interpreter, port, name: newName
     });
+    if (newName && newName !== req.params.name) {
+      try { gitworker.renameProject(req.params.name, newName); } catch (e) {
+        logger.warn('PM2', `同步重命名记录失败: ${e.message}`);
+      }
+    }
     res.json({ success: true });
   } catch (e) {
     logger.error('PM2', `更新进程 ${req.params.name} 失败`, e);
@@ -111,8 +116,14 @@ router.put('/processes/:name', async (req, res) => {
 
 router.delete('/processes/:name', async (req, res) => {
   try {
-    // 同时清理 PM2 进程、workers.json 记录和代码目录
-    await gitworker.removeProject(req.params.name);
+    const name = req.params.name;
+    // 仅 Worker/通用项目部署记录存在时才清理代码目录与 workers.json；普通 PM2 进程只删进程
+    const isDeployed = gitworker.getProjects().some(p => p.name === name);
+    if (isDeployed) {
+      await gitworker.removeProject(name);
+    } else {
+      await pm2.removeProcess(name);
+    }
     res.json({ success: true });
   } catch (e) {
     logger.error('PM2', `删除进程 ${req.params.name} 失败`, e);

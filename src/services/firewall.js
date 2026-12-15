@@ -206,6 +206,13 @@ async function deleteRule(ruleId) {
 // 启用防火墙
 async function enable() {
   try {
+    // 启用前确保面板端口已放行，避免默认 deny 策略把面板/SSH 锁在外面
+    const panelPort = getPanelPort();
+    await ufwExec(['allow', `${panelPort}/tcp`]);
+  } catch (e) {
+    logger.warn('Firewall', `放行面板端口 ${getPanelPort()} 失败: ${e.message || e}`);
+  }
+  try {
     const output = await ufwExec(['--force', 'enable']);
     logger.info('Firewall', '防火墙已启用');
     return { success: true, output: output.trim() };

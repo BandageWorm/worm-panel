@@ -235,11 +235,17 @@ async function confirmDelete(row) {
     await ElMessageBox.confirm(`确定要删除 ${row.name}？操作前会自动备份。`, '确认删除', {
       type: 'warning'
     })
+  } catch {
+    return
+  }
+  try {
     await del(`/nginx/sites/${row.name}`)
     ElMessage.success('已删除')
     fetchSites()
     fetchStatus()
-  } catch {}
+  } catch (e) {
+    ElMessage.error(e.message || '删除失败')
+  }
 }
 
 async function openEditor(row) {

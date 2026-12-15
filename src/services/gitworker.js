@@ -37,7 +37,14 @@ function validateBranch(branch) {
 // 输入校验：项目名只允许安全字符
 function validateEntry(entry) {
   if (entry === undefined || entry === null || entry === '') return;
-  if (typeof entry !== 'string' || !/^[A-Za-z0-9._\/][A-Za-z0-9._\-\/]*$/.test(entry) || entry.includes('..')) {
+  if (
+    typeof entry !== 'string' ||
+    entry.startsWith('/') ||
+    entry.includes('\\') ||
+    entry.includes('..') ||
+    !/^[A-Za-z0-9._][A-Za-z0-9._\-\/]*$/.test(entry) ||
+    entry.split('/').some(seg => !seg || seg === '.' || seg === '..')
+  ) {
     throw new Error('入口文件路径不合法');
   }
 }
@@ -73,10 +80,23 @@ function validateName(name) {
   if (!name || typeof name !== 'string') {
     throw new Error('项目名不能为空');
   }
+  if (name === '.' || name === '..' || name.includes('..')) {
+    throw new Error('项目名不合法');
+  }
   const safePattern = /^[a-zA-Z0-9._\-]+$/;
   if (!safePattern.test(name)) {
     throw new Error('项目名只允许字母、数字、-、_、.');
   }
+}
+
+// 已登记项目的代码目录必须位于 data/workers 内
+function resolveProjectPath(name) {
+  const root = path.resolve(WORKERS_CODE_DIR);
+  const target = path.resolve(WORKERS_CODE_DIR, name);
+  if (target === root || !target.startsWith(root + path.sep)) {
+    throw new Error('项目路径不合法');
+  }
+  return target;
 }
 
 function buildPath() {
@@ -88,7 +108,17 @@ function buildPath() {
     if (fs.existsSync(nvmNodePath)) {
       const versions = fs.readdirSync(nvmNodePath);
       if (versions.length > 0) {
-        const latest = versions.sort().reverse()[0];
+        const parseVer = v => String(v).replace(/^v/, '').split('.').map(n => parseInt(n, 10) || 0);
+        const sorted = [...versions].sort((a, b) => {
+          const pa = parseVer(a);
+          const pb = parseVer(b);
+          for (let i = 0; i < Math.max(pa.length, pb.length); i++) {
+            const diff = (pa[i] || 0) - (pb[i] || 0);
+            if (diff !== 0) return diff;
+          }
+          return 0;
+        });
+        const latest = sorted[sorted.length - 1];
         paths.unshift(path.join(nvmNodePath, latest, 'bin'));
       }
     }
@@ -138,6 +168,45 @@ async function startPm2App(options, projectPath) {
   }
 }
 
+const deploying = new Set();
+
+async function execDeploySteps(repo, branch, projectPath, startApp) {
+  try {
+    // 1. git clone — 使用 execFileAsync 避免命令注入
+    logger.info('GitWorker', `Cloning ${repo} branch ${branch || 'main'}...`);
+    const cloneArgs = ['clone', '--depth', '1'];
+    if (branch && !['main', 'master'].includes(branch)) {
+      cloneArgs.push('--branch', branch);
+    }
+    cloneArgs.push(repo, projectPath);
+
+    await execFileAsync('git', cloneArgs, {
+      timeout: DEPLOY_TIMEOUT,
+      env: { ...process.env, PATH: buildPath() }
+    });
+
+    // 2. npm install — 使用 execFileAsync
+    logger.info('GitWorker', 'Running npm install...');
+    try {
+      await execFileAsync('npm', ['install'], {
+        cwd: projectPath,
+        timeout: DEPLOY_TIMEOUT,
+        env: { ...process.env, PATH: buildPath() }
+      });
+    } catch (e) {
+      logger.warn('GitWorker', `npm install failed (non-fatal): ${e.message}`);
+    }
+
+    return await startApp();
+  } catch (err) {
+    // 失败时清理半成品目录，避免残留无法管理的目录
+    if (!err || !String(err.message || '').startsWith('PM2 启动失败')) {
+      try { fs.rmSync(projectPath, { recursive: true, force: true }); } catch {}
+    }
+    throw err;
+  }
+}
+
 async function deploy({ repo, name, entry, branch, port }) {
   // 输入校验
   validateRepo(repo);
@@ -150,42 +219,22 @@ async function deploy({ repo, name, entry, branch, port }) {
   if (projects.find(p => p.name === name)) {
     throw new Error(`项目 "${name}" 已存在`);
   }
-
-  const projectPath = path.join(WORKERS_CODE_DIR, name);
-  if (!fs.existsSync(WORKERS_CODE_DIR)) fs.mkdirSync(WORKERS_CODE_DIR, { recursive: true });
-  if (fs.existsSync(projectPath)) fs.rmSync(projectPath, { recursive: true, force: true });
-
-  // 1. git clone — 使用 execFileAsync 避免命令注入
-  logger.info('GitWorker', `Cloning ${repo} branch ${branch || 'main'}...`);
-  const cloneArgs = ['clone', '--depth', '1'];
-  if (branch && !['main', 'master'].includes(branch)) {
-    cloneArgs.push('--branch', branch);
+  if (deploying.has(name)) {
+    throw new Error(`项目 "${name}" 正在部署中`);
   }
-  cloneArgs.push(repo, projectPath);
+  deploying.add(name);
 
-  await execFileAsync('git', cloneArgs, {
-    timeout: DEPLOY_TIMEOUT,
-    env: { ...process.env, PATH: buildPath() }
-  });
-
-  // 2. npm install — 使用 execFileAsync
-  logger.info('GitWorker', 'Running npm install...');
+  const projectPath = resolveProjectPath(name);
   try {
-    await execFileAsync('npm', ['install'], {
-      cwd: projectPath,
-      timeout: DEPLOY_TIMEOUT,
-      env: { ...process.env, PATH: buildPath() }
-    });
-  } catch (e) {
-    logger.warn('GitWorker', `npm install failed (non-fatal): ${e.message}`);
-  }
+    if (!fs.existsSync(WORKERS_CODE_DIR)) fs.mkdirSync(WORKERS_CODE_DIR, { recursive: true });
+    if (fs.existsSync(projectPath)) fs.rmSync(projectPath, { recursive: true, force: true });
 
-  // 3. pm2 start wrangler dev (local miniflare)
-  logger.info('GitWorker', `Starting pm2 with wrangler dev on port ${port || 8787}...`);
+    const record = await execDeploySteps(repo, branch, projectPath, async () => {
+      // 3. pm2 start wrangler dev (local miniflare)
+      logger.info('GitWorker', `Starting pm2 with wrangler dev on port ${port || 8787}...`);
+      const npxBin = resolveNpxBin();
 
-  const npxBin = resolveNpxBin();
-
-  await startPm2App({
+      await startPm2App({
         script: npxBin,
         args: ['wrangler', 'dev', entry || 'index.js', '--port', String(port || 8787), '--ip', '0.0.0.0', '--compatibility-date', '2026-05-03'],
         cwd: projectPath,
@@ -197,23 +246,29 @@ async function deploy({ repo, name, entry, branch, port }) {
         log_date_format: 'MM-DD HH:mm:ss',
         max_restarts: 5,
         min_uptime: 10000
-  }, projectPath);
+      }, projectPath);
 
-  // 4. Save record
-  const record = {
-    name,
-    repo,
-    entry: entry || 'index.js',
-    branch: detectBranch(projectPath, branch || 'main'),
-    port: port || 8787,
-    path: projectPath,
-    createdAt: new Date().toISOString()
-  };
-  projects.push(record);
-  saveProjects(projects);
+      // 4. Save record
+      const rec = {
+        name,
+        repo,
+        entry: entry || 'index.js',
+        branch: detectBranch(projectPath, branch || 'main'),
+        port: port || 8787,
+        path: projectPath,
+        createdAt: new Date().toISOString()
+      };
+      const latestProjects = getProjects();
+      latestProjects.push(rec);
+      saveProjects(latestProjects);
+      return rec;
+    });
 
-  logger.info('GitWorker', `Deployed ${name} successfully`);
-  return record;
+    logger.info('GitWorker', `Deployed ${name} successfully`);
+    return record;
+  } finally {
+    deploying.delete(name);
+  }
 }
 
 // 项目列表与 PM2 运行状态合并：PM2 不可用时降级为 unknown，不影响列表返回
@@ -250,12 +305,29 @@ async function listProjectsWithStatus() {
   });
 }
 
+function renameProject(oldName, newName) {
+  validateName(newName);
+  const projects = getProjects();
+  const project = projects.find(p => p.name === oldName);
+  if (!project) return false;
+  project.name = newName;
+  saveProjects(projects);
+  return true;
+}
+
 async function removeProject(name) {
   validateName(name);
 
   const projects = getProjects();
   const idx = projects.findIndex(p => p.name === name);
-  const projectPath = idx !== -1 ? (projects[idx].path || path.join(WORKERS_CODE_DIR, name)) : path.join(WORKERS_CODE_DIR, name);
+  let projectPath = resolveProjectPath(name);
+  if (idx !== -1 && projects[idx].path) {
+    const root = path.resolve(WORKERS_CODE_DIR);
+    const recPath = path.resolve(projects[idx].path);
+    if (recPath !== root && recPath.startsWith(root + path.sep)) {
+      projectPath = recPath;
+    }
+  }
 
   // Stop & delete pm2 process (tolerate if not found)
   await pm2svc.withClient(client => client.delete(name)).catch(() => {});
@@ -284,59 +356,38 @@ async function deployGeneric({ repo, name, branch, command, port }) {
   if (projects.find(p => p.name === name)) {
     throw new Error(`项目 "${name}" 已存在`);
   }
-
-  const projectPath = path.join(WORKERS_CODE_DIR, name);
-  if (!fs.existsSync(WORKERS_CODE_DIR)) fs.mkdirSync(WORKERS_CODE_DIR, { recursive: true });
-  if (fs.existsSync(projectPath)) fs.rmSync(projectPath, { recursive: true, force: true });
-
-  // 1. git clone — 使用 execFileAsync 避免命令注入
-  logger.info('GitWorker', `Cloning ${repo} branch ${branch || 'main'}...`);
-  const cloneArgs = ['clone', '--depth', '1'];
-  if (branch && !['main', 'master'].includes(branch)) {
-    cloneArgs.push('--branch', branch);
+  if (deploying.has(name)) {
+    throw new Error(`项目 "${name}" 正在部署中`);
   }
-  cloneArgs.push(repo, projectPath);
+  deploying.add(name);
 
-  await execFileAsync('git', cloneArgs, {
-    timeout: DEPLOY_TIMEOUT,
-    env: { ...process.env, PATH: buildPath() }
-  });
-
-  // 2. npm install — 使用 execFileAsync
-  logger.info('GitWorker', 'Running npm install...');
+  const projectPath = resolveProjectPath(name);
   try {
-    await execFileAsync('npm', ['install'], {
-      cwd: projectPath,
-      timeout: DEPLOY_TIMEOUT,
-      env: { ...process.env, PATH: buildPath() }
-    });
-  } catch (e) {
-    logger.warn('GitWorker', `npm install failed (non-fatal): ${e.message}`);
-  }
+    if (!fs.existsSync(WORKERS_CODE_DIR)) fs.mkdirSync(WORKERS_CODE_DIR, { recursive: true });
+    if (fs.existsSync(projectPath)) fs.rmSync(projectPath, { recursive: true, force: true });
 
-  // 3. 解析命令为 script + args（白名单方式）
-  const cmd = command || 'npm start';
-  const parts = cmd.trim().split(/\s+/);
-  let scriptBin = parts[0];
-  const scriptArgs = parts.slice(1);
+    const record = await execDeploySteps(repo, branch, projectPath, async () => {
+      // 3. 解析命令为 script + args（白名单方式）
+      const cmd = command || 'npm start';
+      const parts = cmd.trim().split(/\s+/);
+      let scriptBin = parts[0];
+      const scriptArgs = parts.slice(1);
 
-  // 白名单已在 clone 之前由 validateCommand 校验
+      // 解析完整路径
+      try {
+        const resolved = execFileSync('which', [scriptBin], {
+          encoding: 'utf8',
+          env: { ...process.env, PATH: buildPath() }
+        }).trim().split('\n')[0];
+        if (resolved) scriptBin = resolved;
+      } catch {}
 
-  // 解析完整路径
-  try {
-    const resolved = execFileSync('which', [scriptBin], {
-      encoding: 'utf8',
-      env: { ...process.env, PATH: buildPath() }
-    }).trim().split('\n')[0];
-    if (resolved) scriptBin = resolved;
-  } catch {}
+      logger.info('GitWorker', `Starting pm2 with: ${scriptBin} ${scriptArgs.join(' ')}`);
 
-  logger.info('GitWorker', `Starting pm2 with: ${scriptBin} ${scriptArgs.join(' ')}`);
+      const env = { PATH: buildPath() };
+      if (port) env.PORT = String(port);
 
-  const env = { PATH: buildPath() };
-  if (port) env.PORT = String(port);
-
-  await startPm2App({
+      await startPm2App({
         script: scriptBin,
         args: scriptArgs,
         cwd: projectPath,
@@ -348,16 +399,22 @@ async function deployGeneric({ repo, name, branch, command, port }) {
         log_date_format: 'MM-DD HH:mm:ss',
         max_restarts: 5,
         min_uptime: 10000
-  }, projectPath);
+      }, projectPath);
 
-  // 4. Save record
-  const record = { name, repo, command: cmd, branch: detectBranch(projectPath, branch || 'main'), port: port || null, type: 'generic', path: projectPath, createdAt: new Date().toISOString() };
-  projects.push(record);
-  saveProjects(projects);
+      // 4. Save record
+      const rec = { name, repo, command: cmd, branch: detectBranch(projectPath, branch || 'main'), port: port || null, type: 'generic', path: projectPath, createdAt: new Date().toISOString() };
+      const latestProjects = getProjects();
+      latestProjects.push(rec);
+      saveProjects(latestProjects);
+      return rec;
+    });
 
-  logger.info('GitWorker', `Deployed generic project ${name} successfully`);
-  return record;
+    logger.info('GitWorker', `Deployed generic project ${name} successfully`);
+    return record;
+  } finally {
+    deploying.delete(name);
+  }
 }
 
 module.exports = {
-  listProjectsWithStatus, getProjects, saveProjects, deploy, deployGeneric, removeProject };
+  listProjectsWithStatus, getProjects, saveProjects, deploy, deployGeneric, removeProject, renameProject };

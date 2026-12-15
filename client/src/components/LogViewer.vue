@@ -37,6 +37,7 @@
         placeholder="关键字过滤（按回车生效）"
         style="width:220px"
         @keyup.enter="load"
+        @clear="load"
       />
       <el-button size="small" type="primary" @click="load">查询</el-button>
 
@@ -99,15 +100,25 @@ function escapeHtml(text) {
 }
 
 function highlight(line) {
-  const escaped = escapeHtml(line)
+  const text = String(line ?? '')
   const kw = keyword.value.trim()
-  if (!kw) return escaped
-  const escapedKw = escapeHtml(kw).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
-  try {
-    return escaped.replace(new RegExp(escapedKw, 'gi'), m => `<mark>${m}</mark>`)
-  } catch {
-    return escaped
+  if (!kw) return escapeHtml(text)
+  // 在原始文本上定位匹配，再分别转义片段，避免关键字命中 HTML 实体
+  const lower = text.toLowerCase()
+  const needle = kw.toLowerCase()
+  let out = ''
+  let pos = 0
+  while (pos <= text.length) {
+    const idx = lower.indexOf(needle, pos)
+    if (idx === -1) {
+      out += escapeHtml(text.slice(pos))
+      break
+    }
+    out += escapeHtml(text.slice(pos, idx))
+    out += `<mark>${escapeHtml(text.slice(idx, idx + kw.length))}</mark>`
+    pos = idx + kw.length
   }
+  return out
 }
 
 async function loadSources() {
@@ -143,10 +154,13 @@ function onSourceChange() {
   load()
 }
 
+let loadSeq = 0
 async function load() {
+  const seq = ++loadSeq
   if (isFileSource.value && !fileId.value) {
     lines.value = []
     error.value = currentFiles.value.length ? '请选择日志文件' : '该日志源下没有可用文件'
+    loading.value = false
     return
   }
 
@@ -161,6 +175,7 @@ async function load() {
     if (keyword.value.trim()) params.set('keyword', keyword.value.trim())
 
     const res = await get(`/logs?${params.toString()}`)
+    if (seq !== loadSeq) return
     const stickToBottom = !scrolledUp.value
     lines.value = res.lines || []
     matched.value = res.matched || 0
@@ -169,13 +184,14 @@ async function load() {
 
     if (stickToBottom) {
       await nextTick()
-      scrollToBottom()
+      if (seq === loadSeq) scrollToBottom()
     }
   } catch (e) {
+    if (seq !== loadSeq) return
     lines.value = []
     error.value = e.message
   } finally {
-    loading.value = false
+    if (seq === loadSeq) loading.value = false
   }
 }
 

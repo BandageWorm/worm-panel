@@ -103,13 +103,22 @@ async function getEnabledState(name) {
  * 返回按 active 优先排序的服务数组
  */
 async function listServices() {
-  const stdout = await systemctlExec([
-    'list-units', '--type=service', '--all', '--no-pager', '--output=json'
-  ]);
+  let stdout;
+  try {
+    stdout = await systemctlExec([
+      'list-units', '--type=service', '--all', '--no-pager', '--output=json'
+    ]);
+  } catch {
+    // 较旧版本不支持 --output=json 时退回文本输出
+    stdout = await systemctlExec([
+      'list-units', '--type=service', '--all', '--no-pager'
+    ]);
+  }
 
   let units;
   try {
     units = JSON.parse(stdout);
+    if (!Array.isArray(units)) units = parseListUnitsText(stdout);
   } catch {
     // fallback: 某些较旧版本不支持 --output=json，用文本解析
     units = parseListUnitsText(stdout);
@@ -146,22 +155,28 @@ async function listServices() {
  */
 async function getEnabledStates(names) {
   const result = {};
+  let parsed = false;
   // 使用 list-unit-files 一次获取所有状态
   try {
     const stdout = await systemctlExec([
       'list-unit-files', '--type=service', '--no-pager', '--output=json'
     ]);
-    let files;
     try {
-      files = JSON.parse(stdout);
+      const files = JSON.parse(stdout);
+      if (Array.isArray(files)) {
+        for (const f of files) {
+          const name = f.unit_file || f['UNIT FILE'] || '';
+          result[name] = f.state || f.STATE || 'unknown';
+        }
+        parsed = files.length > 0;
+      }
     } catch {
-      files = [];
-    }
-    for (const f of files) {
-      const name = f.unit_file || f['UNIT FILE'] || '';
-      result[name] = f.state || f.STATE || 'unknown';
+      parsed = false;
     }
   } catch {
+    parsed = false;
+  }
+  if (!parsed || Object.keys(result).length === 0) {
     // fallback: 逐个查询
     for (const name of names) {
       result[name] = await getEnabledState(name);
@@ -174,14 +189,21 @@ async function getEnabledStates(names) {
  * 文本格式 fallback 解析
  */
 function parseListUnitsText(text) {
-  const lines = text.split('\n').filter(l => l.trim() && !l.startsWith('UNIT') && !l.includes(' loaded units listed'));
+  const lines = text.split('\n').filter(l => {
+    const trimmed = l.trim();
+    if (!trimmed) return false;
+    if (trimmed.startsWith('UNIT') || trimmed.includes('loaded units listed')) return false;
+    if (/^(LOAD|ACTIVE|SUB|DESCRIPTION)\b/.test(trimmed)) return false;
+    return true;
+  });
   return lines.map(line => {
-    const parts = line.trim().split(/\s+/);
-    if (parts.length >= 5) {
+    // 失败单元行以 ● 开头，去掉后再按列解析
+    const parts = line.trim().replace(/^[●*]\s*/, '').split(/\s+/);
+    if (parts.length >= 4 && parts[0].includes('.')) {
       return {
         unit: parts[0],
-        active: parts[2],
-        sub: parts[3],
+        active: parts[2] || 'unknown',
+        sub: parts[3] || 'unknown',
         description: parts.slice(4).join(' ')
       };
     }

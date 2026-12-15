@@ -10,9 +10,14 @@ async function request(path, options = {}) {
   const res = await fetch(`${BASE_URL}${path}`, { ...options, headers })
 
   if (res.status === 401) {
+    let data = null
+    try { data = await res.json() } catch {}
+    if (path === '/auth/login') {
+      throw new Error(data?.error || '密码错误')
+    }
     localStorage.removeItem('token')
-    window.location.hash = '#/login'
-    throw new Error('登录已过期')
+    if (window.location.hash !== '#/login') window.location.hash = '#/login'
+    throw new Error(data?.error || '登录已过期')
   }
 
   let data
@@ -60,9 +65,11 @@ export function postWithTimeout(path, body, timeoutMs = 150000) {
   })
     .then(async (res) => {
       if (res.status === 401) {
+        let data = null
+        try { data = await res.json() } catch {}
         localStorage.removeItem('token')
-        window.location.hash = '#/login'
-        throw new Error('登录已过期')
+        if (window.location.hash !== '#/login') window.location.hash = '#/login'
+        throw new Error(data?.error || '登录已过期')
       }
       let data
       try {
@@ -94,9 +101,11 @@ export function uploadDirectLink(file, expiresAt) {
     body: form
   }).then(async (res) => {
     if (res.status === 401) {
+      let data = null
+      try { data = await res.json() } catch {}
       localStorage.removeItem('token')
-      window.location.hash = '#/login'
-      throw new Error('登录已过期')
+      if (window.location.hash !== '#/login') window.location.hash = '#/login'
+      throw new Error(data?.error || '登录已过期')
     }
     let data
     try { data = await res.json() } catch { throw new Error('服务器响应异常') }

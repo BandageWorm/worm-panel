@@ -118,7 +118,15 @@ function safeUrlHint(url) {
 function escapeFor(contentType, value) {
   const text = value === undefined || value === null ? '' : String(value);
   if (contentType === 'json') {
-    return text.replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/\n/g, '\\n');
+    return text
+      .replace(/\\/g, '\\\\')
+      .replace(/"/g, '\\"')
+      .replace(/\n/g, '\\n')
+      .replace(/\r/g, '\\r')
+      .replace(/\t/g, '\\t')
+      .replace(/\f/g, '\\f')
+      .replace(/\u0008/g, '\\b')
+      .replace(/[\u0000-\u001f]/g, c => '\\u' + c.charCodeAt(0).toString(16).padStart(4, '0'));
   }
   if (contentType === 'form') return encodeURIComponent(text);
   if (contentType === 'url') return encodeURIComponent(text);

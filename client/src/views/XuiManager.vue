@@ -195,12 +195,19 @@ async function handleSetProxy() {
 async function handleRemoveProxy() {
   try {
     await ElMessageBox.confirm('确定移除 3X-UI 反代入口？', '确认')
-    removing.value = true
+  } catch {
+    return
+  }
+  removing.value = true
+  try {
     await del('/xui/proxy')
     ElMessage.success('已移除')
     fetchStatus()
-  } catch {}
-  removing.value = false
+  } catch (e) {
+    ElMessage.error(e.message || '移除失败')
+  } finally {
+    removing.value = false
+  }
 }
 
 function copyCmd() {

@@ -29,7 +29,7 @@ function validateSiteName(name) {
 
 // 域名/端口会被直接拼进 nginx 配置，必须严格校验，防止注入额外指令
 function validateDomain(domain) {
-  if (!domain || typeof domain !== 'string' || !/^[a-zA-Z0-9*]([a-zA-Z0-9.*-]*[a-zA-Z0-9])?$/.test(domain)) {
+  if (!domain || typeof domain !== 'string' || !/^(?=.{1,253}$)(\*\.)?[a-zA-Z0-9](?:[a-zA-Z0-9-]*[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]*[a-zA-Z0-9])?)*$/.test(domain)) {
     throw new Error('域名格式不合法');
   }
 }
@@ -199,6 +199,9 @@ async function createSite({ domain, targetPort, ssl, sslRedirect, certPath, keyP
   const sitesPath = getSitesPath();
   const fileName = domain.replace(/[^a-zA-Z0-9.-]/g, '') + '.conf';
   const filePath = path.join(sitesPath, fileName);
+  if (isPanelSite(fileName)) {
+    throw new Error('面板自身配置不可覆盖');
+  }
 
   let configText;
   if (ssl) {
@@ -266,7 +269,7 @@ ${httpBlock}
 
 async function updateSite(name, content) {
   validateSiteName(name);
-  if (name === 'panel.conf' || name === 'default.conf') {
+  if (isPanelSite(name)) {
     throw new Error('面板自身配置不可编辑');
   }
 
@@ -296,7 +299,10 @@ async function updateSite(name, content) {
     throw new Error((e.stderr || '').trim() || 'nginx 配置校验失败');
   }
 
-  await reload();
+  const reloaded = await reload();
+  if (!reloaded.success) {
+    throw new Error('配置已写入，但 Nginx 重载失败: ' + reloaded.message);
+  }
 }
 
 async function deleteSite(name) {
@@ -319,7 +325,19 @@ async function deleteSite(name) {
   cleanupOldBackups();
 
   fs.unlinkSync(filePath);
-  await reload();
+  const reloaded = await reload();
+  if (!reloaded.success) {
+    throw new Error('配置已删除，但 Nginx 重载失败: ' + reloaded.message);
+  }
+}
+
+function configHasServerName(text, domain) {
+  if (!domain) return false;
+  for (const m of text.matchAll(/server_name\s+([^;]+);/g)) {
+    const names = m[1].trim().split(/\s+/);
+    if (names.includes(domain)) return true;
+  }
+  return false;
 }
 
 // ── 上传大小限制 ──
@@ -330,15 +348,13 @@ async function applyClientMaxBodySize(domain, sizeMb) {
   if (!fs.existsSync(sitesPath)) return { updated: [] };
 
   const value = `${sizeMb}M`;
-  const escaped = domain ? domain.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') : null;
-  const domainRe = escaped ? new RegExp(`server_name\\s+[^;]*\\b${escaped}\\b`) : null;
   const originals = new Map();
   const updated = [];
 
   for (const file of fs.readdirSync(sitesPath).filter(f => f.endsWith('.conf'))) {
     const filePath = path.join(sitesPath, file);
     const text = fs.readFileSync(filePath, 'utf8');
-    const isPanel = file === 'panel.conf' || (domainRe && domainRe.test(text)) || false;
+    const isPanel = isPanelSite(file) || configHasServerName(text, domain);
     if (!isPanel) continue;
 
     const next = /client_max_body_size\s+[^;]+;/.test(text)
@@ -365,7 +381,10 @@ async function applyClientMaxBodySize(domain, sizeMb) {
     }
     throw new Error('Nginx 配置校验失败: ' + result.message);
   }
-  await reload();
+  const reloaded = await reload();
+  if (!reloaded.success) {
+    throw new Error('配置已写入，但 Nginx 重载失败: ' + reloaded.message);
+  }
   return { updated };
 }
 
@@ -393,10 +412,11 @@ async function reload() {
 // ── Self-Managed Config ──
 
 function generateSelfConfig(domain, port) {
+  const uploadMaxSize = Number(config.getSettings().uploadMaxSize) || 500;
   return `server {
     listen 80;
     server_name ${domain};
-    client_max_body_size 500M;
+    client_max_body_size ${uploadMaxSize}M;
 
     gzip on;
     gzip_comp_level 5;

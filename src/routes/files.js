@@ -52,7 +52,7 @@ router.get('/download-ticket', (req, res) => {
       return res.status(400).json({ error: '路径不能为空' });
     }
     files.getFileInfo(filePath); // 校验存在且不是目录
-    const ticket = signDownloadTicket(filePath);
+    const ticket = signDownloadTicket(filePath, 'files');
     res.json({
       url: `/api/files/download?path=${encodeURIComponent(filePath)}&ticket=${encodeURIComponent(ticket)}`
     });
@@ -106,7 +106,13 @@ router.post('/upload', (req, res) => {
       }
 
       // 净化文件名，并确认最终路径未逃逸目标目录
-      const safeName = sanitizeFilename(req.file.originalname);
+      // multer 默认按 latin1 解码 multipart 文件名，中文等 UTF-8 文件名需转回
+      let originalName = req.file.originalname;
+      if (/[^\x00-\x7f]/.test(originalName)) {
+        const decoded = Buffer.from(originalName, 'latin1').toString('utf8');
+        if (!decoded.includes('\uFFFD')) originalName = decoded;
+      }
+      const safeName = sanitizeFilename(originalName);
       const targetPath = assertInside(targetDir, path.join(targetDir, safeName));
 
       // Move file from temp location

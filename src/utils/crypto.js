@@ -57,8 +57,8 @@ function verifyToken(token) {
 // 下载票据：浏览器原生下载无法携带 Authorization 头，
 // 因此签发短时效、绑定文件路径的票据放进 URL，
 // 避免把 48 小时有效的登录 token 暴露在地址栏/日志里。
-function signDownloadTicket(filePath, expiresIn = '5m') {
-  return jwt.sign({ sub: 'admin', scope: 'download', p: filePath }, JWT_SECRET, { expiresIn });
+function signDownloadTicket(filePath, endpoint = 'files', expiresIn = '5m') {
+  return jwt.sign({ sub: 'admin', scope: 'download', p: filePath, e: endpoint }, JWT_SECRET, { expiresIn });
 }
 
 // 通用短时效票据（如终端 WebSocket），避免把长期 JWT 放进 URL

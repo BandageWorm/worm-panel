@@ -288,18 +288,23 @@ async function fetchData() {
   loading.value = false
 }
 
+let historySeq = 0
 async function loadHistory() {
+  const seq = ++historySeq
   try {
     const res = await get(`/metrics/history?range=${range.value}`)
+    if (seq !== historySeq) return
     history.value = res.points || []
   } catch {
-    history.value = []
+    if (seq === historySeq) history.value = []
   }
 }
 
+let disposed = false
 onMounted(async () => {
   await fetchData()
   await loadHistory()
+  if (disposed) return
 
   // 刷新间隔由系统设置决定（秒）
   refreshSecs = Math.max(2, Number(info.value.panel?.dashboardRefresh) || 5)
@@ -309,6 +314,7 @@ onMounted(async () => {
 })
 
 onUnmounted(() => {
+  disposed = true
   clearInterval(timer)
   clearInterval(historyTimer)
 })

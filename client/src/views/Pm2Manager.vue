@@ -161,7 +161,7 @@
       <el-tab-pane label="日志" name="logs">
         <div class="logs-toolbar">
           <el-input v-model="logProcessName" placeholder="进程名称" size="small" style="width:200px" />
-          <el-button size="small" type="primary" @click="fetchLogs">查看日志</el-button>
+          <el-button size="small" type="primary" @click="fetchLogs()">查看日志</el-button>
           <el-button size="small" @click="autoRefreshLogs = !autoRefreshLogs">
             {{ autoRefreshLogs ? '停止刷新' : '自动刷新' }}
           </el-button>
@@ -189,7 +189,7 @@
 
 <script setup>
 import LoadingBlock from '../components/LoadingBlock.vue'
-import { ref, computed, onMounted, onUnmounted } from 'vue'
+import { ref, computed, onMounted, onUnmounted, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { get, post, put, del, postWithTimeout } from '../api'
 import { useMobile } from '../composables/useMobile'
@@ -264,9 +264,11 @@ const editForm = ref({
   interpreter: ''
 })
 
+let disposed = false
 onMounted(async () => {
   await fetchProcesses()
   loading.value = false
+  if (disposed) return
   fetchConfig()
   fetchWorkerProjects()
   refreshTimer = setInterval(() => {
@@ -275,6 +277,7 @@ onMounted(async () => {
 })
 
 onUnmounted(() => {
+  disposed = true
   clearInterval(refreshTimer)
   clearInterval(logTimer)
   clearInterval(deployTimer)
@@ -285,8 +288,25 @@ async function refreshAll() {
 }
 
 function isDeployedWorker(name) {
+  return workerProjects.value.some(p => p.name === name && p.type !== 'generic')
+}
+
+function isDeployedProject(name) {
   return workerProjects.value.some(p => p.name === name)
 }
+
+watch(autoRefreshLogs, (val) => {
+  if (logTimer) {
+    clearInterval(logTimer)
+    logTimer = null
+  }
+  if (val) {
+    if (logProcessName.value) fetchLogs(true)
+    logTimer = setInterval(() => {
+      if (logProcessName.value) fetchLogs(true)
+    }, 3000)
+  }
+})
 
 async function fetchWorkerProjects() {
   try {
@@ -406,7 +426,9 @@ async function handleRemoveWorker(project) {
 async function fetchProcesses(silent = false) {
   try {
     processes.value = await get('/pm2/processes')
-  } catch {}
+  } catch (e) {
+    if (!silent) ElMessage.error('获取进程列表失败: ' + e.message)
+  }
 }
 
 async function handleDeployGeneric() {
@@ -432,7 +454,7 @@ async function handleDeployGeneric() {
 
 async function handleEdit(row) {
   try {
-    const data = await get(`/pm2/processes/${row.name}`)
+    const data = await get(`/pm2/processes/${encodeURIComponent(row.name)}`)
     editingProcessName.value = row.name
     editForm.value = {
       name: data.name || row.name,
@@ -457,9 +479,10 @@ async function handleSaveEdit() {
   try {
     const payload = { ...editForm.value }
     if (payload.port === null || payload.port === undefined) {
-      delete payload.port
+      // 传空字符串让后端删除已有的 PORT 环境变量
+      payload.port = ''
     }
-    await put(`/pm2/processes/${editingProcessName.value}`, payload)
+    await put(`/pm2/processes/${encodeURIComponent(editingProcessName.value)}`, payload)
     ElMessage.success('进程已更新并重启')
     editDialogVisible.value = false
     fetchProcesses()
@@ -469,62 +492,82 @@ async function handleSaveEdit() {
   savingEdit.value = false
 }
 
-async function handleDeleteProcess(row) {
+async function confirmAction(message, title = '确认', type = '') {
   try {
-    await ElMessageBox.confirm(`确定删除进程 "${row.name}"？将从 PM2 中移除。`, '确认删除', { type: 'warning' })
-    await del(`/pm2/processes/${row.name}`)
+    await ElMessageBox.confirm(message, title, { type })
+    return true
+  } catch {
+    return false
+  }
+}
+
+async function handleDeleteProcess(row) {
+  const extra = isDeployedProject(row.name) ? '，并删除本地代码目录' : ''
+  if (!(await confirmAction(`确定删除进程 "${row.name}"？将从 PM2 中移除${extra}。`, '确认删除', 'warning'))) return
+  try {
+    await del(`/pm2/processes/${encodeURIComponent(row.name)}`)
     ElMessage.success('已删除')
     fetchProcesses()
     fetchWorkerProjects()
-  } catch {}
-}
-
-async function handleStart(row) {
-  try {
-    const action = row.status === 'online' ? '重启' : '启动'
-    await ElMessageBox.confirm(`确定${action} ${row.name}？`, '确认')
-    await post(`/pm2/start/${row.name}`)
-    ElMessage.success(`${action}成功`)
-    fetchProcesses()
-  } catch {}
-}
-
-async function handleReload(row) {
-  try {
-    await ElMessageBox.confirm(`确定重载 ${row.name}？`, '确认')
-    await post(`/pm2/reload/${row.name}`)
-    ElMessage.success('已重载')
-    fetchProcesses()
-  } catch {}
-}
-
-async function handleStop(row) {
-  try {
-    await ElMessageBox.confirm(`确定停止 ${row.name}？`, '确认', { type: 'warning' })
-    await post(`/pm2/stop/${row.name}`)
-    ElMessage.success('已停止')
-    fetchProcesses()
-  } catch {}
-}
-
-async function fetchLogs() {
-  if (!logProcessName.value) return
-  try {
-    const res = await get(`/pm2/logs/${logProcessName.value}`)
-    logContent.value = res.logs
   } catch (e) {
     ElMessage.error(e.message)
   }
 }
 
-async function handleClearLogs() {
+async function handleStart(row) {
+  const action = row.status === 'online' ? '重启' : '启动'
+  if (!(await confirmAction(`确定${action} ${row.name}？`))) return
+  try {
+    await post(`/pm2/start/${encodeURIComponent(row.name)}`)
+    ElMessage.success(`${action}成功`)
+    fetchProcesses()
+  } catch (e) {
+    ElMessage.error(e.message)
+  }
+}
+
+async function handleReload(row) {
+  if (!(await confirmAction(`确定重载 ${row.name}？`))) return
+  try {
+    await post(`/pm2/reload/${encodeURIComponent(row.name)}`)
+    ElMessage.success('已重载')
+    fetchProcesses()
+  } catch (e) {
+    ElMessage.error(e.message)
+  }
+}
+
+async function handleStop(row) {
+  if (!(await confirmAction(`确定停止 ${row.name}？`, '确认', 'warning'))) return
+  try {
+    await post(`/pm2/stop/${encodeURIComponent(row.name)}`)
+    ElMessage.success('已停止')
+    fetchProcesses()
+  } catch (e) {
+    ElMessage.error(e.message)
+  }
+}
+
+async function fetchLogs(silent = false) {
   if (!logProcessName.value) return
   try {
-    await ElMessageBox.confirm(`确定清空 "${logProcessName.value}" 的日志？`, '确认', { type: 'warning' })
-    await del(`/pm2/logs/${logProcessName.value}`)
+    const res = await get(`/pm2/logs/${encodeURIComponent(logProcessName.value)}`)
+    logContent.value = res.logs
+  } catch (e) {
+    if (!silent) ElMessage.error(e.message)
+  }
+}
+
+async function handleClearLogs() {
+  if (!logProcessName.value) return
+  if (!(await confirmAction(`确定清空 "${logProcessName.value}" 的日志？`, '确认', 'warning'))) return
+  try {
+    await del(`/pm2/logs/${encodeURIComponent(logProcessName.value)}`)
     logContent.value = ''
     ElMessage.success('日志已清空')
-  } catch {}
+  } catch (e) {
+    ElMessage.error(e.message)
+  }
 }
 
 async function fetchConfig() {

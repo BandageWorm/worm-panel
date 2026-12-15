@@ -23,7 +23,7 @@ router.post('/jobs', async (req, res) => {
     res.json(job);
   } catch (e) {
     logger.error('Cron', '创建任务失败', e);
-    const status = e.message.includes('已存在') ? 400 : 500;
+    const status = /已存在|不能为空|不能包含换行/.test(e.message) ? 400 : 500;
     res.status(status).json({ error: e.message });
   }
 });

@@ -235,7 +235,10 @@ async function getHealth() {
     })
     .catch(err => {
       logger.warn('Health', '健康汇总失败：' + (err.message || err));
-      return { status: 'unknown', items: [], cachedAt: new Date().toISOString() };
+      const result = { status: 'unknown', items: [], cachedAt: new Date().toISOString() };
+      cache = result;
+      cacheAt = Date.now();
+      return result;
     })
     .finally(() => {
       inflight = null;

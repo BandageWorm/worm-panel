@@ -218,12 +218,16 @@ async function createJob({ name, schedule, command }) {
 // 编辑任务
 async function updateJob(id, { name, schedule, command, enabled }) {
   if (!id) throw new Error('任务 ID 不能为空');
-  // undefined / null 表示该字段不修改；传了字符串就必须是单行且非空，
+  // undefined 表示该字段不修改；传了其他值就必须是非空单行字符串，
   // 否则会写出「周期后面没有命令」这类结构损坏的 cron 行
   for (const [label, v] of [['任务名称', name], ['执行周期', schedule], ['命令', command]]) {
-    if (typeof v !== 'string') continue;
+    if (v === undefined) continue;
+    if (typeof v !== 'string') throw new Error(`${label}不能为空`);
     assertSingleLine(label, v);
     if (!v.trim()) throw new Error(`${label}不能为空`);
+  }
+  if (enabled !== undefined && typeof enabled !== 'boolean') {
+    throw new Error('启用状态必须是布尔值');
   }
 
   const resolve = await acquireLock();
@@ -315,9 +319,11 @@ async function deleteJob(id) {
     await writeCrontab(newLines.join('\n'));
 
     // 清理历史记录文件
-    const histFile = path.join(HISTORY_DIR, `${id}.jsonl`);
-    if (fs.existsSync(histFile)) {
-      fs.unlinkSync(histFile);
+    if (/^[\w-]+$/.test(id)) {
+      const histFile = path.join(HISTORY_DIR, `${id}.jsonl`);
+      if (fs.existsSync(histFile)) {
+        fs.unlinkSync(histFile);
+      }
     }
 
     logger.info('Cron', `删除任务: ${id}`);
@@ -410,6 +416,7 @@ function getHistory(id) {
 
 // 追加历史记录
 function appendHistory(id, record) {
+  if (typeof id !== 'string' || !/^[\w-]+$/.test(id)) return;
   ensureHistoryDir();
   const histFile = path.join(HISTORY_DIR, `${id}.jsonl`);
 

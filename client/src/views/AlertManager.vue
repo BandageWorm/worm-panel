@@ -131,7 +131,7 @@
                 <div class="form-tip" v-pre>预设中的 {{key}} 需要替换为你的密钥</div>
               </el-form-item>
               <el-form-item label="地址">
-                <el-input v-model="form.webhook.url" placeholder="https://example.com/hook" />
+                <el-input v-model="form.webhook.url" :placeholder="configured.webhook ? '已配置，留空表示不修改' : 'https://example.com/hook'" />
                 <div class="form-tip" v-if="configured.webhook">当前已配置：{{ data.channels?.webhook?.urlHint || '已配置' }}</div>
               </el-form-item>
               <el-form-item label="请求方法">
@@ -146,6 +146,7 @@
                   <el-radio-button value="json">JSON</el-radio-button>
                   <el-radio-button value="form">表单</el-radio-button>
                   <el-radio-button value="text">纯文本</el-radio-button>
+                  <el-radio-button value="url">URL 参数</el-radio-button>
                 </el-radio-group>
               </el-form-item>
               <el-form-item label="请求体模板">
@@ -314,7 +315,7 @@ function applyPreset(id) {
   form.webhook.method = p.method
   form.webhook.contentType = p.contentType
   form.webhook.body = p.body
-  if (!form.webhook.url) form.webhook.url = p.url
+  form.webhook.url = p.url
 }
 
 async function load() {

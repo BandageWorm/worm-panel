@@ -24,20 +24,25 @@ export function useAsyncData(loader, options = {}) {
   const loading = ref(false)
   const data = ref(initial)
   const error = ref(null)
+  let seq = 0
 
   async function load(...args) {
+    const id = ++seq
     loading.value = true
     error.value = null
     try {
       const result = await loader(...args)
-      data.value = result
+      // 只接受最后一次请求的结果，避免慢请求覆盖新数据
+      if (id === seq) data.value = result
       return result
     } catch (e) {
-      error.value = e
-      ElMessage.error(errorPrefix ? `${errorPrefix}: ${e.message}` : e.message)
+      if (id === seq) {
+        error.value = e
+        ElMessage.error(errorPrefix ? `${errorPrefix}: ${e.message}` : e.message)
+      }
       return undefined
     } finally {
-      loading.value = false
+      if (id === seq) loading.value = false
     }
   }
 

@@ -219,7 +219,8 @@ function readTailManually(filePath, lines) {
 
   const chunkSize = 64 * 1024;
   let position = size;
-  let collected = '';
+  const chunks = [];
+  let newlineCount = 0;
 
   while (position > 0) {
     const readSize = Math.min(chunkSize, position);
@@ -231,11 +232,19 @@ function readTailManually(filePath, lines) {
     } finally {
       fs.closeSync(fd);
     }
-    collected = buffer.toString('utf8') + collected;
-    const count = collected.split('\n').length;
-    if (count > lines + 1) break;
+    chunks.unshift(buffer);
+    for (const b of buffer) {
+      if (b === 0x0a) newlineCount++;
+    }
+    if (newlineCount > lines + 1) break;
   }
 
+  // Buffer 拼接后再统一按 UTF-8 解码，避免多字节字符被分块边界截断
+  let collected = Buffer.concat(chunks).toString('utf8');
+  if (position > 0) {
+    const idx = collected.indexOf('\n');
+    if (idx !== -1) collected = collected.slice(idx + 1);
+  }
   return collected.split('\n');
 }
 

@@ -8,7 +8,7 @@ const router = Router();
 
 const EMAIL_PORTS = [465, 587];
 const WEBHOOK_METHODS = ['GET', 'POST', 'PUT'];
-const CONTENT_TYPES = ['json', 'form', 'text'];
+const CONTENT_TYPES = ['json', 'form', 'text', 'url'];
 
 function asString(value, fallback = '') {
   if (value === undefined || value === null) return fallback;
@@ -83,9 +83,11 @@ function buildChannels(current, input) {
     const w = input.webhook;
     const method = asString(w.method, current.webhook.method || 'POST').toUpperCase();
     const contentType = asString(w.contentType, current.webhook.contentType || 'json').toLowerCase();
+    const newUrl = asString(w.url);
     next.webhook = {
       enabled: asBool(w.enabled, current.webhook.enabled),
-      url: w.url !== undefined ? asString(w.url) : current.webhook.url,
+      // 凭据留空表示沿用旧值（前端不回显完整 URL）
+      url: newUrl ? newUrl : current.webhook.url,
       method,
       contentType,
       body: w.body !== undefined ? String(w.body) : current.webhook.body,
@@ -95,7 +97,7 @@ function buildChannels(current, input) {
       errors.push('Webhook 请求方法只支持 GET / POST / PUT');
     }
     if (!CONTENT_TYPES.includes(next.webhook.contentType)) {
-      errors.push('Webhook 内容类型只支持 json / form / text');
+      errors.push('Webhook 内容类型只支持 json / form / text / url');
     }
     if (next.webhook.url && !/^https?:\/\//i.test(next.webhook.url)) {
       errors.push('Webhook 地址必须以 http:// 或 https:// 开头');
@@ -113,7 +115,7 @@ function buildRules(current, input) {
   const next = { ...(current || {}) };
 
   for (const [id, patch] of Object.entries(input || {})) {
-    if (!alerts.RULES[id]) {
+    if (!Object.prototype.hasOwnProperty.call(alerts.RULES, id)) {
       errors.push(`未知的告警规则：${id}`);
       continue;
     }

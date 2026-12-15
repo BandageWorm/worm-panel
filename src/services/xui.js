@@ -96,7 +96,7 @@ async function detectConfig(installPath) {
       const c = JSON.parse(raw);
       return {
         webPort: c.webPort || null,
-        webPath: c.webPath || null,
+        webPath: c.webBasePath || c.webPath || null,
         webCertFile: c.webCertFile || null,
         webKeyFile: c.webKeyFile || null
       };
@@ -165,12 +165,12 @@ async function getStatus() {
   // Build direct access URL
   const serverIP = getServerIP();
   let directUrl = null;
+  let useHttps = false;
+  if (xuiConfig && xuiConfig.webCertFile && xuiConfig.webKeyFile) {
+    useHttps = fs.existsSync(xuiConfig.webCertFile) && fs.existsSync(xuiConfig.webKeyFile);
+  }
   if (serverIP && port && webPath) {
     const path = webPath.startsWith('/') ? webPath : '/' + webPath;
-    let useHttps = false;
-    if (xuiConfig && xuiConfig.webCertFile && xuiConfig.webKeyFile) {
-      useHttps = fs.existsSync(xuiConfig.webCertFile) && fs.existsSync(xuiConfig.webKeyFile);
-    }
     directUrl = `${useHttps ? 'https' : 'http'}://${serverIP}:${port}${path}`;
   }
 
@@ -189,6 +189,7 @@ async function getStatus() {
     uptime,
     installPath,
     directUrl,
+    https: useHttps,
     serverIP,
     proxyUrl: proxyInfo?.url || null,
     proxyDomain: proxyInfo?.domain || null
@@ -208,7 +209,7 @@ async function setProxy(domain) {
     throw new Error('无法读取 3X-UI 端口，请检查 3X-UI 是否正常运行');
   }
   nginx.validateDomain(domain);
-  const isHttps = status.directUrl?.startsWith('https://') || false;
+  const isHttps = !!status.https || status.directUrl?.startsWith('https://') || false;
   const protocol = isHttps ? 'https' : 'http';
   const backendUrl = `${protocol}://127.0.0.1:${status.port}`;
   const proxyUrl = `https://${domain}/`;
@@ -240,7 +241,12 @@ async function setProxy(domain) {
   // 根路径重定向到 3X-UI webPath，后续请求透传避免 asset 路径翻倍
   // webPath 来自 3X-UI 数据库，写入配置前限制字符集
   const rawWebPath = status.webPath || '/';
-  const webPath = /^[A-Za-z0-9._\-\/]+$/.test(rawWebPath) ? rawWebPath : '/';
+  let webPath = rawWebPath.startsWith('/') ? rawWebPath : '/' + rawWebPath;
+  if (!/^[A-Za-z0-9._\-\/]+$/.test(webPath)) webPath = '/';
+  // webPath 为根路径时重定向到自身会造成死循环，直接跳过
+  const rootRedirect = webPath !== '/'
+    ? `    location = / {\n        return 301 ${webPath};\n    }\n\n`
+    : '';
   const nginxConfig = `server {
     listen 443 ssl;
     server_name ${domain};
@@ -248,11 +254,7 @@ async function setProxy(domain) {
     ssl_certificate     ${certPath};
     ssl_certificate_key ${keyPath};
 
-    location = / {
-        return 301 ${webPath};
-    }
-
-    location / {
+${rootRedirect}    location / {
         proxy_pass ${backendUrl};
         proxy_ssl_verify off;
         proxy_set_header Host $host;
@@ -289,17 +291,18 @@ server {
 }
 
 async function removeProxy() {
-  const cfg = config.load();
-  if (cfg.xui) cfg.xui.proxy = null;
-  config.save(cfg);
-
   const configPath = path.join(nginx.getSitesPath(), 'xui.conf');
   if (fs.existsSync(configPath)) {
     fs.unlinkSync(configPath);
-    try {
-      await nginx.reload();
-    } catch {}
   }
+  const reloaded = await nginx.reload();
+  if (!reloaded.success) {
+    throw new Error('配置已删除，但 Nginx 重载失败: ' + reloaded.message);
+  }
+
+  const cfg = config.load();
+  if (cfg.xui) cfg.xui.proxy = null;
+  config.save(cfg);
 
   return { success: true };
 }

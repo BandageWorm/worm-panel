@@ -77,9 +77,18 @@ function applySettings(cfg, input) {
 router.put('/', async (req, res) => {
   try {
     const { port, mode, domain, password, settings } = req.body;
+
+    // 先完成异步哈希，再读取配置并同步写回，避免 await 期间覆盖其他请求的配置变更
+    let newPasswordHash = null;
+    if (password !== undefined) {
+      if (typeof password !== 'string' || password.length < 6) {
+        return res.status(400).json({ error: '密码至少 6 位' });
+      }
+      newPasswordHash = await hashPassword(password);
+    }
+
     const cfg = config.load();
     const oldMode = cfg.mode;
-    const oldUploadMaxSize = config.getSettings(cfg).uploadMaxSize;
     const changes = [];
 
     // 更新端口
@@ -97,9 +106,6 @@ router.put('/', async (req, res) => {
       if (mode !== 'standalone' && mode !== 'proxy') {
         return res.status(400).json({ error: '模式必须是 standalone 或 proxy' });
       }
-      if (mode === 'proxy' && !domain && !cfg.domain) {
-        return res.status(400).json({ error: '切换到 proxy 模式需要提供域名' });
-      }
       cfg.mode = mode;
       changes.push('mode');
     }
@@ -113,12 +119,14 @@ router.put('/', async (req, res) => {
       changes.push('domain');
     }
 
+    // proxy 模式必须绑定域名，避免出现 mode=proxy 且 domain=null 的非法状态
+    if (cfg.mode === 'proxy' && !cfg.domain) {
+      return res.status(400).json({ error: 'proxy 模式需要配置域名' });
+    }
+
     // 更新密码
-    if (password !== undefined) {
-      if (typeof password !== 'string' || password.length < 6) {
-        return res.status(400).json({ error: '密码至少 6 位' });
-      }
-      cfg.passwordHash = await hashPassword(password);
+    if (newPasswordHash) {
+      cfg.passwordHash = newPasswordHash;
       cfg.tokensValidAfter = Math.floor(Date.now() / 1000) * 1000;
       changes.push('password');
     }
@@ -135,7 +143,10 @@ router.put('/', async (req, res) => {
     // 写入配置
     config.save(cfg);
 
-    // 如果切换到 proxy 模式且有域名，更新 nginx 面板配置
+    const uploadMaxSize = config.getSettings(cfg).uploadMaxSize;
+    let nginxSynced = null;
+
+    // 如果处于 proxy 模式且有域名，更新 nginx 面板配置
     if (cfg.mode === 'proxy' && cfg.domain) {
       try {
         nginx.writeSelfConfig();
@@ -144,6 +155,15 @@ router.put('/', async (req, res) => {
         changes.push('nginx-config');
       } catch (e) {
         logger.warn('Settings', `写入 nginx 配置失败: ${e.message}`);
+      }
+      // 同步面板相关站点的 client_max_body_size，避免 nginx 先拦成 413
+      try {
+        const result = await nginx.applyClientMaxBodySize(cfg.domain, uploadMaxSize);
+        nginxSynced = result.updated;
+        if (result.updated.length > 0) changes.push('nginx-body-size');
+      } catch (e) {
+        logger.warn('Settings', `同步 nginx 上传上限失败: ${e.message}`);
+        nginxSynced = { error: e.message };
       }
     }
 
@@ -156,20 +176,6 @@ router.put('/', async (req, res) => {
         changes.push('nginx-config-removed');
       } catch (e) {
         logger.warn('Settings', `清理 nginx 配置失败: ${e.message}`);
-      }
-    }
-
-    // 上传上限变化时同步面板 nginx 的 client_max_body_size，否则会被 nginx 先拦成 413
-    const uploadMaxSize = config.getSettings(cfg).uploadMaxSize;
-    let nginxSynced = null;
-    if (uploadMaxSize !== oldUploadMaxSize && cfg.mode === 'proxy' && cfg.domain) {
-      try {
-        const result = await nginx.applyClientMaxBodySize(cfg.domain, uploadMaxSize);
-        nginxSynced = result.updated;
-        if (result.updated.length > 0) changes.push('nginx-body-size');
-      } catch (e) {
-        logger.warn('Settings', `同步 nginx 上传上限失败: ${e.message}`);
-        nginxSynced = { error: e.message };
       }
     }
 
@@ -198,8 +204,9 @@ router.put('/password', async (req, res) => {
     if (typeof password !== 'string' || password.length < 6) {
       return res.status(400).json({ error: '密码至少 6 位' });
     }
+    const hash = await hashPassword(password);
     const cfg = config.load();
-    cfg.passwordHash = await hashPassword(password);
+    cfg.passwordHash = hash;
     cfg.tokensValidAfter = Math.floor(Date.now() / 1000) * 1000;
     config.save(cfg);
     res.json({ success: true, message: '密码已修改' });

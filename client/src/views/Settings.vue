@@ -293,14 +293,18 @@ async function confirmRestart() {
         type: 'warning'
       }
     )
-    restarting.value = true
+  } catch {
+    return
+  }
+  restarting.value = true
+  try {
     await post('/settings/restart')
     ElMessage.success('面板正在重启，请稍后刷新页面...')
     setTimeout(() => {
       window.location.reload()
     }, 5000)
-  } catch {
-    // cancelled
+  } catch (e) {
+    ElMessage.error(e.message || '重启失败')
   } finally {
     restarting.value = false
   }

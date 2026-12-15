@@ -61,32 +61,46 @@ function createTerminal(ws, req) {
       try {
         if (ws.readyState === 1) {
           ws.send(JSON.stringify({ type: 'exit' }));
+          ws.close();
         }
       } catch {}
+      ptyProcess = null;
     });
 
     ptyProcess = term;
 
     ws.on('message', (raw) => {
+      const text = raw.toString();
+      let msg;
       try {
-        const msg = JSON.parse(raw.toString());
-        if (msg.type === 'input') {
+        msg = JSON.parse(text);
+      } catch {
+        // 非 JSON 输入按原始字符写入终端
+        if (ptyProcess) {
+          try { ptyProcess.write(text); } catch {}
+        }
+        return;
+      }
+      if (!msg || typeof msg !== 'object') return;
+      try {
+        if (msg.type === 'input' && typeof msg.data === 'string') {
           term.write(msg.data);
         } else if (msg.type === 'resize') {
-          resizePty(msg.cols, msg.rows);
+          const cols = parseInt(msg.cols, 10);
+          const rows = parseInt(msg.rows, 10);
+          if (cols > 0 && rows > 0) resizePty(cols, rows);
         }
-      } catch {
-        // If not JSON, treat as raw input
-        if (ptyProcess) {
-          try { ptyProcess.write(raw.toString()); } catch {}
-        }
-      }
+      } catch {}
     });
 
   } catch (err) {
     // node-pty not available or failed to spawn
-    ws.send(JSON.stringify({ type: 'output', data: `\r\n\x1b[31m终端启动失败: ${err.message}\x1b[0m\r\n` }));
-    ws.close();
+    try {
+      if (ws.readyState === 1) {
+        ws.send(JSON.stringify({ type: 'output', data: `\r\n\x1b[31m终端启动失败: ${err.message}\x1b[0m\r\n` }));
+      }
+    } catch {}
+    try { ws.close(); } catch {}
     return;
   }
 
