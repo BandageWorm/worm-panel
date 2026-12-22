@@ -32,6 +32,7 @@ const DEFAULT_CONFIG = {
   domain: null,
   passwordHash: '',
   setupToken: null,
+  transferApiKey: null,
   settings: { ...DEFAULT_SETTINGS },
   alerts: { ...DEFAULT_ALERTS },
 };

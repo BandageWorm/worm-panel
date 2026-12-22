@@ -143,7 +143,7 @@ router.put('/', async (req, res) => {
     // 写入配置
     config.save(cfg);
 
-    const uploadMaxSize = config.getSettings(cfg).uploadMaxSize;
+    const uploadMaxSize = nginx.effectiveBodyLimitMb();
     let nginxSynced = null;
 
     // 如果处于 proxy 模式且有域名，更新 nginx 面板配置

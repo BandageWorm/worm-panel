@@ -1,10 +1,11 @@
 const { Router } = require('express');
 const fs = require('fs');
-const path = require('path');
 const multer = require('multer');
 const directlink = require('../services/directlink');
+const transfer = require('../services/transfer');
 const config = require('../services/config');
 const logger = require('../utils/logger');
+const { sendFileWithRange } = require('../utils/download');
 
 const router = Router();
 
@@ -139,9 +140,25 @@ router.delete('/:token', (req, res) => {
 // ── 公开下载处理函数（无需鉴权），由 index.js 挂到 GET /d/:token ──
 function publicDownload(req, res) {
   const token = req.params.token;
+
+  // 先查文件中转：过期或文件缺失时删除记录并返回 404
+  const tmeta = transfer.get(token);
+  if (tmeta) {
+    if (transfer.isExpired(tmeta)) {
+      transfer.remove(token);
+      return res.status(404).send('Not Found');
+    }
+    const tfp = transfer.filePath(token);
+    if (!fs.existsSync(tfp)) {
+      transfer.remove(token);
+      return res.status(404).send('Not Found');
+    }
+    return sendFileWithRange(req, res, tmeta, tfp);
+  }
+
   const meta = directlink.get(token);
 
-  // token 不存在或已过期 → 404
+  // token 不存在或已过期 → 404（直链保持原有语义：不删除文件与记录）
   if (!meta || directlink.isExpired(meta)) {
     return res.status(404).send('Not Found');
   }
@@ -151,59 +168,7 @@ function publicDownload(req, res) {
     return res.status(404).send('Not Found');
   }
 
-  const stat = fs.statSync(fp);
-  const total = stat.size;
-  const fileName = meta.originalName || token;
-
-  res.setHeader('Accept-Ranges', 'bytes');
-  res.setHeader('Content-Type', meta.mime || 'application/octet-stream');
-  res.setHeader('Content-Disposition', `attachment; filename*=UTF-8''${encodeURIComponent(fileName)}`);
-
-  const range = req.headers.range;
-  if (range) {
-    // 形如 "bytes=start-end"
-    const match = /^bytes=(\d*)-(\d*)$/.exec(range);
-    if (!match) {
-      res.status(416).setHeader('Content-Range', `bytes */${total}`);
-      return res.end();
-    }
-    let start;
-    let end;
-    if (match[1] === '') {
-      // 后缀区间 bytes=-N：取文件最后 N 个字节
-      const suffix = match[2] === '' ? 0 : parseInt(match[2], 10);
-      if (!suffix) {
-        res.status(416).setHeader('Content-Range', `bytes */${total}`);
-        return res.end();
-      }
-      start = Math.max(0, total - suffix);
-      end = total - 1;
-    } else {
-      start = parseInt(match[1], 10);
-      end = match[2] === '' ? total - 1 : parseInt(match[2], 10);
-    }
-
-    // 区间非法：起点越界或起点大于终点
-    if (isNaN(start) || start >= total || start > end) {
-      res.status(416).setHeader('Content-Range', `bytes */${total}`);
-      return res.end();
-    }
-    if (end >= total) end = total - 1;
-
-    res.status(206);
-    res.setHeader('Content-Range', `bytes ${start}-${end}/${total}`);
-    res.setHeader('Content-Length', end - start + 1);
-    const stream = fs.createReadStream(fp, { start, end });
-    stream.on('error', () => { if (!res.headersSent) res.status(500); res.end(); });
-    return stream.pipe(res);
-  }
-
-  // 无 Range：完整下载
-  res.status(200);
-  res.setHeader('Content-Length', total);
-  const stream = fs.createReadStream(fp);
-  stream.on('error', () => { if (!res.headersSent) res.status(500); res.end(); });
-  stream.pipe(res);
+  return sendFileWithRange(req, res, meta, fp);
 }
 
 module.exports = { router, publicDownload };

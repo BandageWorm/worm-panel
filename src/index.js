@@ -85,6 +85,10 @@ function createApp() {
   const directlinkRoute = require('./routes/directlink');
   app.use('/api/directlink', authMiddleware, directlinkRoute.router);
 
+  // 文件中转 — 路由内部按端点区分 API Key 与登录 JWT 鉴权
+  const transferRoute = require('./routes/transfer');
+  app.use('/api/transfer', transferRoute.router);
+
   // 文件直链 — 公开下载端点，无需鉴权。必须注册在 SPA fallback 之前，否则会被前端路由拦截
   // :filename 段仅用于让 wget/curl 等下载器从 URL 推断文件名，实际按 :token 查文件
   app.get('/d/:token/:filename', directlinkRoute.publicDownload);

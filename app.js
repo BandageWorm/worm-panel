@@ -9,6 +9,7 @@ const autosync = require('./src/services/autosync');
 const metrics = require('./src/services/metrics');
 const traffic = require('./src/services/traffic');
 const alerts = require('./src/services/alerts');
+const transfer = require('./src/services/transfer');
 const { createTerminal } = require('./src/services/terminal');
 const logger = require('./src/utils/logger');
 
@@ -25,11 +26,13 @@ process.on('exit', () => {
   try { metrics.saveNow(); } catch {}
   try { traffic.saveNow(); } catch {}
   try { alerts.stop(); } catch {}
+  try { transfer.stop(); } catch {}
 });
 for (const sig of ['SIGTERM', 'SIGINT']) {
   process.on(sig, () => {
     try { metrics.stop(); } catch {}
     try { alerts.stop(); } catch {}
+    try { transfer.stop(); } catch {}
     process.exit(0);
   });
 }
@@ -43,6 +46,7 @@ function startCollectors() {
   trafficTimer = setInterval(() => traffic.tick(new Date()), 10000);
   if (trafficTimer.unref) trafficTimer.unref();
   alerts.start();
+  transfer.start();
 }
 
 const cfg = config.load();

@@ -6,6 +6,7 @@ client/dist/
 *.log
 data/ssl
 data/directlink/
+data/transfer/
 data/cron-history/
 .kiro
 .env

@@ -3,7 +3,6 @@ const path = require('path');
 const { execFile, exec } = require('child_process');
 const { promisify } = require('util');
 const nginx = require('./nginx');
-const config = require('./config');
 
 const execFileAsync = promisify(execFile);
 const execAsync = promisify(exec);
@@ -289,7 +288,7 @@ async function applyToNginx(domain, targetPort) {
 
   // Generate SSL nginx config
   // http2 + 压缩 + TLS 会话复用：否则 1MB 级的 JS 会以未压缩形式逐个串行下载，首屏极慢
-  const uploadMaxSize = Number(config.getSettings().uploadMaxSize) || 500;
+  const uploadMaxSize = nginx.effectiveBodyLimitMb();
   const sslConfig = `server {
     listen 443 ssl http2;
     server_name ${domain};

@@ -8,6 +8,9 @@
         <el-tab-pane label="文件直链" name="directlink">
           <DirectLinkManager v-if="activeTab === 'directlink'" />
         </el-tab-pane>
+        <el-tab-pane label="文件中转" name="transfer">
+          <TransferManager v-if="activeTab === 'transfer'" />
+        </el-tab-pane>
       </el-tabs>
     </el-card>
   </div>
@@ -18,8 +21,9 @@ import { ref, onMounted, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import FileBrowser from '../components/FileBrowser.vue'
 import DirectLinkManager from './DirectLinkManager.vue'
+import TransferManager from './TransferManager.vue'
 
-const TABS = ['browse', 'directlink']
+const TABS = ['browse', 'directlink', 'transfer']
 
 const route = useRoute()
 const router = useRouter()

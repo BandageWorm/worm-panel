@@ -121,3 +121,24 @@ export function listDirectLinks() {
 export function deleteDirectLink(token) {
   return del(`/directlink/${encodeURIComponent(token)}`)
 }
+
+// 文件中转 — 管理接口（登录 JWT）
+export function getTransferKey() {
+  return get('/transfer/key')
+}
+
+export function resetTransferKey() {
+  return post('/transfer/key', {})
+}
+
+export function listTransferFiles() {
+  return get('/transfer')
+}
+
+export function deleteTransferFile(token) {
+  return del(`/transfer/${encodeURIComponent(token)}`)
+}
+
+export function getTransferGuide() {
+  return get('/transfer/guide')
+}

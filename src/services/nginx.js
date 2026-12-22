@@ -3,6 +3,7 @@ const path = require('path');
 const { exec, execFile } = require('child_process');
 const { promisify } = require('util');
 const config = require('./config');
+const transfer = require('./transfer');
 
 const execAsync = promisify(exec);
 const execFileAsync = promisify(execFile);
@@ -341,6 +342,14 @@ function configHasServerName(text, domain) {
 }
 
 // ── 上传大小限制 ──
+// 面板自身的 client_max_body_size 必须覆盖所有上传入口，
+// 文件中转固定 100MB，因此取 max(uploadMaxSize, 100)，
+// 否则 nginx 会在请求到达 Node 之前直接返回 413。
+function effectiveBodyLimitMb() {
+  const uploadMaxSize = Number(config.getSettings().uploadMaxSize) || 500;
+  return Math.max(uploadMaxSize, transfer.MAX_UPLOAD_MB);
+}
+
 // 面板自身的 client_max_body_size 必须与实际上传上限一致，
 // 否则 nginx 会在请求到达 Node 之前直接返回 413。
 async function applyClientMaxBodySize(domain, sizeMb) {
@@ -412,7 +421,7 @@ async function reload() {
 // ── Self-Managed Config ──
 
 function generateSelfConfig(domain, port) {
-  const uploadMaxSize = Number(config.getSettings().uploadMaxSize) || 500;
+  const uploadMaxSize = effectiveBodyLimitMb();
   return `server {
     listen 80;
     server_name ${domain};
@@ -568,6 +577,6 @@ module.exports = {
   getStatus, listSites, getSite, createSite, updateSite, deleteSite,
   validate, reload, reloadIfValid, writeSelfConfig, writeDefaultConfig,
   writeSiteConfig, getSitesPath, validateDomain, validatePort,
-  applyClientMaxBodySize,
+  applyClientMaxBodySize, effectiveBodyLimitMb, generateSelfConfig,
   listBackups, getBackup
 };
