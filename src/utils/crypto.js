@@ -63,7 +63,8 @@ function signDownloadTicket(filePath, endpoint = 'files', expiresIn = '5m') {
 
 // 通用短时效票据（如终端 WebSocket），避免把长期 JWT 放进 URL
 function signScopedTicket(scope, expiresIn = '30s') {
-  return jwt.sign({ sub: 'admin', scope }, JWT_SECRET, { expiresIn });
+  // jti 用于服务端做一次性消费，防止 URL 中的票据在有效期内被重放
+  return jwt.sign({ sub: 'admin', scope, jti: crypto.randomUUID() }, JWT_SECRET, { expiresIn });
 }
 
 module.exports = { hashPassword, comparePassword, signToken, verifyToken, signDownloadTicket, signScopedTicket, JWT_SECRET };

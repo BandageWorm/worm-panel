@@ -62,7 +62,8 @@ const app = createApp();
 
 function startServer(server) {
   // Attach WebSocket server for terminal
-  const wss = new WebSocketServer({ noServer: true });
+  // 终端输入正常远小于该上限；限制单帧大小避免恶意客户端占用内存
+  const wss = new WebSocketServer({ noServer: true, maxPayload: 1024 * 1024 });
 
   wss.on('connection', (ws, req) => {
     createTerminal(ws, req);

@@ -315,6 +315,9 @@ async function applyToNginx(domain, targetPort) {
         proxy_set_header X-Forwarded-Proto $scheme;
         proxy_set_header Upgrade $http_upgrade;
         proxy_set_header Connection "upgrade";
+        # WebSocket 默认会被 60s 的 proxy_read_timeout 掐断，放宽后由服务端心跳兜底
+        proxy_read_timeout 3600s;
+        proxy_send_timeout 3600s;
     }
 }
 
