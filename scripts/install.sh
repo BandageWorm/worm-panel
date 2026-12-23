@@ -111,6 +111,23 @@ npm install -g pm2 wrangler ws
 
 log_ok "Global packages installed (pm2, wrangler)"
 
+# ── PM2 开机恢复 ──
+# 面板会在每次变更 PM2 进程后自动执行 pm2 dump（等价 pm2 save）；
+# 这里负责首次安装时注册 systemd 开机服务，否则服务器重启后进程列表不会恢复。
+if [ "$(id -u)" -eq 0 ] && command -v pm2 &> /dev/null; then
+  if [ -f /etc/systemd/system/pm2-root.service ]; then
+    log_info "PM2 startup service already exists (pm2-root.service)"
+  else
+    log_info "Configuring PM2 startup service..."
+    if pm2 startup systemd -u root --hp /root >> /tmp/pm2-startup-install.log 2>&1; then
+      systemctl enable pm2-root >/dev/null 2>&1 || true
+      log_ok "PM2 startup service configured (pm2-root.service)"
+    else
+      log_warn "PM2 startup configuration failed, see /tmp/pm2-startup-install.log"
+    fi
+  fi
+fi
+
 # ── rclone (云备份) ──
 
 if ! command -v rclone &> /dev/null; then

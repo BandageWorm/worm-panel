@@ -13,7 +13,7 @@
           </el-table-column>
           <el-table-column label="状态" width="90">
             <template #default="{ row }">
-              <el-tag :type="row.status === 'online' ? 'success' : 'danger'" size="small">
+              <el-tag :type="statusTagType(row.status)" size="small">
                 {{ row.status }}
               </el-tag>
             </template>
@@ -29,11 +29,12 @@
             <template #default="{ row }">{{ formatUptime(row.uptime) }}</template>
           </el-table-column>
           <el-table-column prop="restarts" label="重启次数" width="80" />
-          <el-table-column label="操作" width="280" :fixed="isMobile ? false : 'right'">
+          <el-table-column label="操作" width="330" :fixed="isMobile ? false : 'right'">
             <template #default="{ row }">
               <div class="actions-wrap">
               <el-button size="small" plain :type="row.status === 'online' ? 'primary' : 'success'" @click="handleStart(row)">{{ row.status === 'online' ? '重启' : '启动' }}</el-button>
-              <el-button size="small" plain type="primary" @click="handleReload(row)">重载</el-button>
+              <el-button v-if="isCluster(row)" size="small" plain type="primary" @click="handleReload(row)">重载</el-button>
+              <el-button v-if="isDeployedProject(row.name)" size="small" plain type="success" :loading="updatingName === row.name" @click="handleUpdateProject(row)">更新</el-button>
               <el-button size="small" plain type="warning" @click="handleEdit(row)">编辑</el-button>
               <el-button size="small" plain type="danger" @click="handleStop(row)">停止</el-button>
               <el-button size="small" plain type="danger" @click="handleDeleteProcess(row)">删除</el-button>
@@ -52,23 +53,30 @@
         <!-- 通过 Git 部署的项目：与 PM2 进程状态关联展示 -->
         <div class="worker-bar" v-if="workerProjects.length">
           <span class="worker-bar-title">Git 部署项目：</span>
-          <el-tooltip
-            v-for="w in workerProjects"
-            :key="w.name"
-            :content="`${runtimeText(w)} · 端口 ${w.port}${runtimeSuffix(w)}`"
-            placement="top"
-          >
-            <el-tag
-              :type="runtimeTagType(w)"
-              size="small"
-              effect="plain"
-              closable
-              class="worker-chip"
-              @close="handleRemoveWorker(w)"
+          <span v-for="w in workerProjects" :key="w.name" class="worker-item">
+            <el-tooltip
+              :content="`${runtimeText(w)} · 端口 ${w.port}${runtimeSuffix(w)}`"
+              placement="top"
             >
-              {{ w.name }} · {{ runtimeLabel(w) }}
-            </el-tag>
-          </el-tooltip>
+              <el-tag
+                :type="runtimeTagType(w)"
+                size="small"
+                effect="plain"
+                closable
+                class="worker-chip"
+                @close="handleRemoveWorker(w)"
+              >
+                {{ w.name }} · {{ runtimeLabel(w) }}
+              </el-tag>
+            </el-tooltip>
+            <el-button
+              size="small"
+              link
+              type="primary"
+              :loading="updatingName === w.name"
+              @click="handleUpdateProject(w)"
+            >更新</el-button>
+          </span>
         </div>
 
         <!-- Deploy Worker Dialog -->
@@ -129,27 +137,51 @@
             <el-form-item label="进程名称">
               <el-input v-model="editForm.name" placeholder="process-name" />
             </el-form-item>
-            <el-form-item label="启动命令" required>
-              <el-input v-model="editForm.script" placeholder="如: /usr/bin/node 或 npx" />
-            </el-form-item>
-            <el-form-item label="启动参数">
-              <el-input v-model="editForm.args" type="textarea" :rows="2" placeholder="wrangler pages dev public --ip 0.0.0.0 --port 9001" />
-            </el-form-item>
-            <el-form-item label="工作目录">
-              <el-input v-model="editForm.cwd" placeholder="/opt/worm-panel/data/workers/my-app" />
-            </el-form-item>
-            <el-form-item label="端口">
-              <el-input-number v-model="editForm.port" :min="1" :max="65535" :step="1" placeholder="不填则不设置" controls-position="right" style="width:100%" />
-            </el-form-item>
-            <el-form-item label="解释器">
-              <el-select v-model="editForm.interpreter" clearable placeholder="自动检测" style="width:100%">
-                <el-option label="node" value="node" />
-                <el-option label="python3" value="python3" />
-                <el-option label="python" value="python" />
-                <el-option label="bash" value="bash" />
-                <el-option label="sh" value="sh" />
-              </el-select>
-            </el-form-item>
+            <template v-if="editForm.type === 'worker'">
+              <el-form-item label="入口文件" required>
+                <el-input v-model="editForm.entry" placeholder="index.js" />
+              </el-form-item>
+              <el-form-item label="端口" required>
+                <el-input-number v-model="editForm.port" :min="1" :max="65535" :step="1" controls-position="right" style="width:100%" />
+              </el-form-item>
+              <div class="edit-hint">Worker 项目由 Wrangler 运行，启动脚本和参数均由入口文件、端口生成；代码变更请使用“更新”。</div>
+            </template>
+            <template v-else-if="editForm.type === 'generic'">
+              <el-form-item label="启动命令" required>
+                <el-input v-model="editForm.command" placeholder="npm start" />
+              </el-form-item>
+              <el-form-item label="端口">
+                <el-input-number v-model="editForm.port" :min="1" :max="65535" :step="1" placeholder="不填则不设置" controls-position="right" style="width:100%" />
+              </el-form-item>
+              <div class="edit-hint">常规项目保存后会按新的启动命令和端口重建 PM2 进程；代码变更请使用“更新”。</div>
+            </template>
+            <template v-else>
+              <el-form-item label="启动命令" required>
+                <el-input v-model="editForm.script" placeholder="如: /usr/bin/node 或 npx" />
+              </el-form-item>
+              <el-form-item label="启动参数">
+                <el-input v-model="editForm.args" type="textarea" :rows="2" placeholder="--port 9001" />
+              </el-form-item>
+              <el-form-item label="工作目录" required>
+                <el-input v-model="editForm.cwd" placeholder="/opt/worm-panel/data/workers/my-app" />
+              </el-form-item>
+              <el-form-item label="端口">
+                <el-input-number v-model="editForm.port" :min="1" :max="65535" :step="1" placeholder="不填则不设置" controls-position="right" style="width:100%" />
+              </el-form-item>
+              <el-form-item label="解释器">
+                <el-select v-model="editForm.interpreter" clearable placeholder="自动检测" style="width:100%">
+                  <el-option label="node" value="node" />
+                  <el-option label="python3" value="python3" />
+                  <el-option label="python" value="python" />
+                  <el-option label="bash" value="bash" />
+                  <el-option label="sh" value="sh" />
+                  <el-option label="none（直接执行）" value="none" />
+                </el-select>
+              </el-form-item>
+              <div class="edit-hint" v-if="editForm.type === 'external'">
+                该进程尚未纳入面板统一配置；保存后它的完整运行配置会写入统一数据源，后续可在 PM2 页面管理。
+              </div>
+            </template>
           </el-form>
           <template #footer>
             <el-button @click="editDialogVisible = false">取消</el-button>
@@ -160,7 +192,17 @@
 
       <el-tab-pane label="日志" name="logs">
         <div class="logs-toolbar">
-          <el-input v-model="logProcessName" placeholder="进程名称" size="small" style="width:200px" />
+          <el-select
+            v-model="logProcessName"
+            filterable
+            allow-create
+            default-first-option
+            placeholder="选择或输入进程名称"
+            size="small"
+            style="width:220px"
+          >
+            <el-option v-for="p in processes" :key="`${p.name}-${p.pm_id}`" :label="p.name" :value="p.name" />
+          </el-select>
           <el-button size="small" type="primary" @click="fetchLogs()">查看日志</el-button>
           <el-button size="small" @click="autoRefreshLogs = !autoRefreshLogs">
             {{ autoRefreshLogs ? '停止刷新' : '自动刷新' }}
@@ -168,18 +210,19 @@
           <el-button size="small" type="danger" @click="handleClearLogs" :disabled="!logContent">清空日志</el-button>
         </div>
         <pre class="log-output" v-if="logContent">{{ logContent }}</pre>
-        <el-empty v-else description="输入进程名称查看日志" />
+        <el-empty v-else :description="logProcessName ? '暂无日志输出' : '选择进程后查看日志'" />
       </el-tab-pane>
 
-      <el-tab-pane label="配置" name="config">
+      <el-tab-pane label="配置预览" name="config">
         <div class="config-toolbar">
-          <el-button size="small" type="primary" :loading="savingConfig" @click="saveConfig">保存配置</el-button>
+          <span class="config-note">只读预览：以下启动配置由统一数据源 data/pm2-apps.json 生成。要修改配置，请使用进程列表中的“编辑”或 Git 部署项目的“更新”。</span>
         </div>
         <el-input
           v-model="configContent"
           type="textarea"
           :rows="25"
           class="config-editor"
+          readonly
         />
       </el-tab-pane>
     </el-tabs>
@@ -204,6 +247,7 @@ const loading = ref(true)
 const processes = ref([])
 const activeTab = ref('processes')
 let refreshTimer = null
+let processesRequest = null
 
 // Logs
 const logProcessName = ref('')
@@ -213,7 +257,6 @@ let logTimer = null
 
 // Config
 const configContent = ref('')
-const savingConfig = ref(false)
 const autoRefresh = ref(true)
 
 // Deploy Worker（后端已合并 PM2 运行状态）
@@ -221,6 +264,7 @@ const deployDialogVisible = ref(false)
 const deploying = ref(false)
 const deployElapsed = ref(0)
 const workerProjects = ref([])
+const updatingName = ref('')
 const deployForm = ref({
   repo: '',
   name: '',
@@ -231,7 +275,22 @@ const deployForm = ref({
 let deployTimer = null
 
 const NAME_PATTERN = /^[a-zA-Z0-9._-]+$/
+const CONFIG_NAME_PARTS = ['.json', '.yml', '.yaml', '.config.js', '.config.cjs', '.config.mjs']
 const REPO_PATTERN = /^(https?:\/\/[^\s;|&`$]+|git:\/\/[^\s;|&`$]+|git@[^\s;|&`$]+:[^\s;|&`$]+)$/
+
+function validateNameInput(name) {
+  if (!name) return '项目名称不能为空'
+  if (name.length > 64) return '项目名称不能超过 64 个字符'
+  if (!NAME_PATTERN.test(name) || name.includes('..')) {
+    return '项目名称只能包含字母、数字、-、_、.'
+  }
+  if (name === 'all' || !Number.isNaN(Number(name))) return '项目名称不能使用 PM2 保留名'
+  const lower = name.toLowerCase()
+  if (CONFIG_NAME_PARTS.some(part => lower.includes(part))) {
+    return '项目名称不能包含 .json、.yml、.yaml 或 .config.js 等片段'
+  }
+  return ''
+}
 
 const deployStage = computed(() => {
   if (deployElapsed.value < 8) return '正在克隆仓库…'
@@ -256,12 +315,15 @@ const editDialogVisible = ref(false)
 const savingEdit = ref(false)
 const editingProcessName = ref('')
 const editForm = ref({
+  type: 'external',
   name: '',
   script: '',
   args: '',
   cwd: '',
   port: null,
-  interpreter: ''
+  interpreter: '',
+  entry: '',
+  command: ''
 })
 
 let disposed = false
@@ -272,7 +334,7 @@ onMounted(async () => {
   fetchConfig()
   fetchWorkerProjects()
   refreshTimer = setInterval(() => {
-    if (autoRefresh.value) fetchProcesses(true)
+    if (autoRefresh.value && !document.hidden) fetchProcesses(true)
   }, 5000)
 })
 
@@ -293,6 +355,18 @@ function isDeployedWorker(name) {
 
 function isDeployedProject(name) {
   return workerProjects.value.some(p => p.name === name)
+}
+
+function isCluster(row) {
+  return /cluster/i.test(row?.execMode || '')
+}
+
+function statusTagType(status) {
+  if (status === 'online') return 'success'
+  if (status === 'stopped') return 'info'
+  if (status === 'errored') return 'danger'
+  if (status === 'backoff' || status === 'launching' || status === 'stopping' || status === 'waiting restart') return 'warning'
+  return 'info'
 }
 
 watch(autoRefreshLogs, (val) => {
@@ -366,8 +440,9 @@ async function handleDeploy() {
     ElMessage.warning('仓库地址格式不合法')
     return
   }
-  if (!NAME_PATTERN.test(name)) {
-    ElMessage.warning('项目名称只允许字母、数字、-、_、.')
+  const nameError = validateNameInput(name)
+  if (nameError) {
+    ElMessage.warning(nameError)
     return
   }
   if (!Number.isInteger(port) || port < 1024 || port > 65535) {
@@ -403,6 +478,32 @@ async function handleDeploy() {
   }
 }
 
+async function handleUpdateProject(project) {
+  if (updatingName.value) return
+  const name = typeof project === 'string' ? project : project.name
+  const ok = await confirmAction(
+    `确定从 GitHub 更新项目「${name}」吗？将拉取最新代码、安装依赖并重启进程，本地未提交的修改会被覆盖。`,
+    '更新代码',
+    'warning'
+  )
+  if (!ok) return
+
+  updatingName.value = name
+  try {
+    const res = await postWithTimeout(`/gitworker/projects/${encodeURIComponent(name)}/update`, {}, 150000)
+    if (res.updated) {
+      ElMessage.success(`更新成功：${res.previousCommit || '-'} → ${res.commit || '-'}`)
+    } else {
+      ElMessage.success(`已是最新代码（${res.commit || '已重启'}），进程已重启`)
+    }
+    await refreshAll()
+  } catch (e) {
+    ElMessage.error('更新失败: ' + e.message)
+  } finally {
+    updatingName.value = ''
+  }
+}
+
 async function handleRemoveWorker(project) {
   try {
     await ElMessageBox.confirm(
@@ -424,32 +525,52 @@ async function handleRemoveWorker(project) {
 }
 
 async function fetchProcesses(silent = false) {
-  try {
-    processes.value = await get('/pm2/processes')
-  } catch (e) {
-    if (!silent) ElMessage.error('获取进程列表失败: ' + e.message)
+  // 不并发堆积列表请求；自动轮询遇到已经在途的请求直接跳过
+  if (processesRequest) {
+    if (silent) return
+    try { await processesRequest } catch {}
   }
+  const request = (async () => {
+    try {
+      processes.value = await get('/pm2/processes')
+    } catch (e) {
+      if (!silent) ElMessage.error('获取进程列表失败: ' + e.message)
+    }
+  })()
+  processesRequest = request
+  try { await request } finally { if (processesRequest === request) processesRequest = null }
 }
 
 async function handleDeployGeneric() {
-  if (!genericForm.value.repo || !genericForm.value.name) {
+  const repo = String(genericForm.value.repo || '').trim()
+  const name = String(genericForm.value.name || '').trim()
+  if (!repo || !name) {
     ElMessage.warning('请填写仓库地址和项目名称')
+    return
+  }
+  if (!REPO_PATTERN.test(repo)) {
+    ElMessage.warning('仓库地址格式不合法')
+    return
+  }
+  const nameError = validateNameInput(name)
+  if (nameError) {
+    ElMessage.warning(nameError)
     return
   }
   deployingGeneric.value = true
   try {
-    const payload = { ...genericForm.value }
+    const payload = { ...genericForm.value, repo, name }
     if (!payload.port) delete payload.port
-    await post('/gitworker/deploy-generic', payload)
+    await postWithTimeout('/gitworker/deploy-generic', payload)
     ElMessage.success('部署成功')
     genericDialogVisible.value = false
     genericForm.value = { repo: '', name: '', command: 'npm start', branch: 'main', port: null }
-    fetchProcesses()
-    fetchWorkerProjects()
+    await refreshAll()
   } catch (e) {
     ElMessage.error(e.message)
+  } finally {
+    deployingGeneric.value = false
   }
-  deployingGeneric.value = false
 }
 
 async function handleEdit(row) {
@@ -457,12 +578,15 @@ async function handleEdit(row) {
     const data = await get(`/pm2/processes/${encodeURIComponent(row.name)}`)
     editingProcessName.value = row.name
     editForm.value = {
+      type: data.type || 'external',
       name: data.name || row.name,
       script: data.script || '',
       args: data.args || '',
       cwd: data.cwd || '',
-      port: data.port ? Number(data.port) : null,
-      interpreter: data.interpreter || ''
+      port: data.port === '' || data.port === null || data.port === undefined ? null : Number(data.port),
+      interpreter: data.interpreter || '',
+      entry: data.entry || '',
+      command: data.command || ''
     }
     editDialogVisible.value = true
   } catch (e) {
@@ -471,25 +595,52 @@ async function handleEdit(row) {
 }
 
 async function handleSaveEdit() {
-  if (!editForm.value.script) {
-    ElMessage.warning('请填写启动命令')
+  const f = editForm.value
+  if (!f.name) {
+    ElMessage.warning('请填写进程名称')
     return
+  }
+  let payload
+  if (f.type === 'worker') {
+    if (!f.entry) { ElMessage.warning('请填写入口文件'); return }
+    if (f.port === null || f.port === undefined || !Number.isInteger(Number(f.port))) {
+      ElMessage.warning('端口必须是 1-65535 之间的整数')
+      return
+    }
+    payload = { name: f.name.trim(), entry: f.entry.trim(), port: Number(f.port) }
+  } else if (f.type === 'generic') {
+    if (!f.command) { ElMessage.warning('请填写启动命令'); return }
+    payload = {
+      name: f.name.trim(),
+      command: f.command.trim(),
+      port: f.port === null || f.port === undefined ? '' : Number(f.port)
+    }
+  } else {
+    if (!f.script) {
+      ElMessage.warning('请填写启动命令')
+      return
+    }
+    payload = {
+      name: f.name.trim(),
+      script: f.script.trim(),
+      args: f.args,
+      cwd: f.cwd.trim(),
+      interpreter: f.interpreter,
+      port: f.port === null || f.port === undefined ? '' : Number(f.port)
+    }
   }
   savingEdit.value = true
   try {
-    const payload = { ...editForm.value }
-    if (payload.port === null || payload.port === undefined) {
-      // 传空字符串让后端删除已有的 PORT 环境变量
-      payload.port = ''
-    }
-    await put(`/pm2/processes/${encodeURIComponent(editingProcessName.value)}`, payload)
-    ElMessage.success('进程已更新并重启')
+    const res = await put(`/pm2/processes/${encodeURIComponent(editingProcessName.value)}`, payload)
+    if (res && res.warning) ElMessage.warning(res.warning)
+    else ElMessage.success('进程已更新并重启')
     editDialogVisible.value = false
-    fetchProcesses()
+    await refreshAll()
   } catch (e) {
     ElMessage.error(e.message)
+  } finally {
+    savingEdit.value = false
   }
-  savingEdit.value = false
 }
 
 async function confirmAction(message, title = '确认', type = '') {
@@ -518,8 +669,9 @@ async function handleStart(row) {
   const action = row.status === 'online' ? '重启' : '启动'
   if (!(await confirmAction(`确定${action} ${row.name}？`))) return
   try {
-    await post(`/pm2/start/${encodeURIComponent(row.name)}`)
-    ElMessage.success(`${action}成功`)
+    const res = await post(`/pm2/start/${encodeURIComponent(row.name)}`)
+    if (res && res.warning) ElMessage.warning(res.warning)
+    else ElMessage.success(`${action}成功`)
     fetchProcesses()
   } catch (e) {
     ElMessage.error(e.message)
@@ -529,8 +681,9 @@ async function handleStart(row) {
 async function handleReload(row) {
   if (!(await confirmAction(`确定重载 ${row.name}？`))) return
   try {
-    await post(`/pm2/reload/${encodeURIComponent(row.name)}`)
-    ElMessage.success('已重载')
+    const res = await post(`/pm2/reload/${encodeURIComponent(row.name)}`)
+    if (res && res.warning) ElMessage.warning(res.warning)
+    else ElMessage.success('已重载')
     fetchProcesses()
   } catch (e) {
     ElMessage.error(e.message)
@@ -540,8 +693,9 @@ async function handleReload(row) {
 async function handleStop(row) {
   if (!(await confirmAction(`确定停止 ${row.name}？`, '确认', 'warning'))) return
   try {
-    await post(`/pm2/stop/${encodeURIComponent(row.name)}`)
-    ElMessage.success('已停止')
+    const res = await post(`/pm2/stop/${encodeURIComponent(row.name)}`)
+    if (res && res.warning) ElMessage.warning(res.warning)
+    else ElMessage.success('已停止')
     fetchProcesses()
   } catch (e) {
     ElMessage.error(e.message)
@@ -562,9 +716,9 @@ async function handleClearLogs() {
   if (!logProcessName.value) return
   if (!(await confirmAction(`确定清空 "${logProcessName.value}" 的日志？`, '确认', 'warning'))) return
   try {
-    await del(`/pm2/logs/${encodeURIComponent(logProcessName.value)}`)
+    const res = await del(`/pm2/logs/${encodeURIComponent(logProcessName.value)}`)
     logContent.value = ''
-    ElMessage.success('日志已清空')
+    ElMessage.success(res && res.cleared === false ? '没有可清空的日志文件' : '日志已清空')
   } catch (e) {
     ElMessage.error(e.message)
   }
@@ -575,17 +729,6 @@ async function fetchConfig() {
     const res = await get('/pm2/config')
     configContent.value = res.content
   } catch {}
-}
-
-async function saveConfig() {
-  savingConfig.value = true
-  try {
-    await put('/pm2/config', { content: configContent.value })
-    ElMessage.success('配置已保存')
-  } catch (e) {
-    ElMessage.error(e.message)
-  }
-  savingConfig.value = false
 }
 
 function formatUptime(seconds) {
@@ -629,6 +772,11 @@ function formatUptime(seconds) {
 .worker-bar-title {
   flex: 0 0 auto;
 }
+.worker-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+}
 .worker-chip {
   cursor: pointer;
 }
@@ -636,6 +784,12 @@ function formatUptime(seconds) {
   font-size: 12px;
   color: #909399;
   line-height: 1.5;
+}
+.edit-hint {
+  margin: -4px 0 8px 100px;
+  font-size: 12px;
+  line-height: 1.5;
+  color: #909399;
 }
 .auto-refresh {
   font-size: 12px;
@@ -661,6 +815,11 @@ function formatUptime(seconds) {
 }
 .config-toolbar {
   margin-bottom: 12px;
+}
+.config-note {
+  font-size: 12px;
+  line-height: 1.6;
+  color: #909399;
 }
 .config-editor {
   font-family: Consolas, 'Source Code Pro', monospace;

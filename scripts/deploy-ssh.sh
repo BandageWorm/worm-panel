@@ -28,7 +28,7 @@ Worm Panel 一键自动部署
   bash scripts/deploy-ssh.sh --verify-only          仅做部署后自检
   bash scripts/deploy-ssh.sh --skip-verify          跳过部署后自检
   bash scripts/deploy-ssh.sh --from <ref>           额外同步 <ref> 到 HEAD 之间已提交的变更
-  bash scripts/deploy-ssh.sh --verify-heavy         自检时实际调用 pm2.reloadAll（会重启 PM2 进程）
+  bash scripts/deploy-ssh.sh --verify-heavy         自检时实际调用 pm2.list()（只读）
   bash scripts/deploy-ssh.sh --install-dir /opt/worm-panel
 
 说明:
@@ -270,7 +270,7 @@ verify_deployed() {
   local heavy_env=""
   if [ "$VERIFY_HEAVY" -eq 1 ]; then
     heavy_env="WORM_VERIFY_HEAVY=1"
-    log_warn "已启用 --verify-heavy：将实际调用 pm2.reloadAll()，会重启服务器上的 PM2 进程"
+    log_warn "已启用 --verify-heavy：将实际调用 pm2.list() 与配置预览生成（只读）"
   fi
 
   log_info "自检 3/3: 核心行为（在运行目录 $INSTALL_DIR 用 node 直接校验模块）"
@@ -358,15 +358,20 @@ function check(name, ok, detail) {
     check('settings 路由加载', false, e.message);
   }
 
-  // 4) pm2：reloadAll 已正确导出即可；实际执行会重启生产进程，仅 --verify-heavy 下进行
+  // 4) pm2：统一配置源与关键导出检查；实际连接 PM2 仅在 --verify-heavy 下进行
   try {
     const pm2 = require('./src/services/pm2');
-    check('pm2.reloadAll 已导出', typeof pm2.reloadAll === 'function', typeof pm2.reloadAll);
+    const pm2Registry = require('./src/services/pm2Registry');
+    check('pm2.list 已导出', typeof pm2.list === 'function', typeof pm2.list);
+    check('pm2.updateProcess 已导出', typeof pm2.updateProcess === 'function', typeof pm2.updateProcess);
+    check('pm2 统一配置模块可加载', typeof pm2Registry.listApps === 'function' && typeof pm2Registry.buildStartOptions === 'function');
     if (process.env.WORM_VERIFY_HEAVY === '1') {
-      const reloaded = await pm2.reloadAll();
-      check('pm2.reloadAll 实际执行（--verify-heavy）', Array.isArray(reloaded), JSON.stringify(reloaded));
+      const list = await pm2.list();
+      check('pm2.list 实际执行（--verify-heavy）', Array.isArray(list), 'length=' + (list && list.length));
+      const preview = pm2.getConfigPreview();
+      check('pm2 配置预览可生成', typeof preview.content === 'string' && preview.content.length > 0, 'length=' + (preview.content || '').length);
     } else {
-      console.log('SKIP  pm2.reloadAll 实际执行（会重启 PM2 进程，需 --verify-heavy）');
+      console.log('SKIP  pm2.list 实际执行（会连接 PM2 守护进程，需 --verify-heavy）');
     }
   } catch (e) {
     check('pm2 模块加载', false, e.message);

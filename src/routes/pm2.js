@@ -1,14 +1,27 @@
+'use strict';
+
 const { Router } = require('express');
 const pm2 = require('../services/pm2');
+const registry = require('../services/pm2Registry');
 const gitworker = require('../services/gitworker');
 const logger = require('../utils/logger');
 
 const router = Router();
 
+function fail(res, e, label) {
+  logger.error('PM2', label, e);
+  const status = e && e.status >= 400 && e.status < 600 ? e.status : 500;
+  res.status(status).json({ error: e && e.message ? e.message : String(e) });
+}
+
+function withWarning(payload, result) {
+  if (result && result.dumpError) payload.warning = `操作已完成，但保存开机恢复配置失败: ${result.dumpError}`;
+  return payload;
+}
+
 router.get('/processes', async (req, res) => {
   try {
-    const processes = await pm2.list();
-    res.json(processes);
+    res.json(await pm2.list());
   } catch (e) {
     logger.error('PM2', '获取进程列表失败', e);
     res.status(500).json({ error: 'PM2 连接失败: ' + e.message });
@@ -17,153 +30,143 @@ router.get('/processes', async (req, res) => {
 
 router.post('/restart/:name', async (req, res) => {
   try {
-    await pm2.restart(req.params.name);
-    res.json({ success: true });
+    const result = await pm2.restart(req.params.name);
+    res.json(withWarning({ success: true }, result));
   } catch (e) {
-    logger.error('PM2', `重启 ${req.params.name} 失败`, e);
-    res.status(500).json({ error: e.message });
+    fail(res, e, `重启 ${req.params.name} 失败`);
   }
 });
 
 router.post('/start/:name', async (req, res) => {
   try {
-    await pm2.start(req.params.name);
-    res.json({ success: true });
+    const result = await pm2.start(req.params.name);
+    res.json(withWarning({ success: true, action: result.action }, result));
   } catch (e) {
-    logger.error('PM2', `启动 ${req.params.name} 失败`, e);
-    res.status(500).json({ error: e.message });
+    fail(res, e, `启动 ${req.params.name} 失败`);
   }
 });
 
 router.post('/stop/:name', async (req, res) => {
   try {
-    await pm2.stop(req.params.name);
-    res.json({ success: true });
+    const result = await pm2.stop(req.params.name);
+    res.json(withWarning({ success: true }, result));
   } catch (e) {
-    logger.error('PM2', `停止 ${req.params.name} 失败`, e);
-    res.status(500).json({ error: e.message });
+    fail(res, e, `停止 ${req.params.name} 失败`);
   }
 });
 
 router.post('/reload/:name', async (req, res) => {
   try {
-    await pm2.reload(req.params.name);
-    res.json({ success: true });
+    const result = await pm2.reload(req.params.name);
+    res.json(withWarning({ success: true }, result));
   } catch (e) {
-    logger.error('PM2', `重载 ${req.params.name} 失败`, e);
-    res.status(500).json({ error: e.message });
+    fail(res, e, `重载 ${req.params.name} 失败`);
   }
 });
 
-router.get('/logs/:name', (req, res) => {
+router.get('/logs/:name', async (req, res) => {
   try {
     const lines = Math.min(2000, Math.max(1, parseInt(req.query.lines, 10) || 200));
-    const logs = pm2.getLogs(req.params.name, lines);
-    res.json({ logs });
+    const result = await pm2.getLogs(req.params.name, lines);
+    res.json(result);
   } catch (e) {
-    logger.error('PM2', `获取日志 ${req.params.name} 失败`, e);
-    res.status(500).json({ error: e.message });
+    fail(res, e, `获取日志 ${req.params.name} 失败`);
   }
 });
 
-router.delete('/logs/:name', (req, res) => {
+router.delete('/logs/:name', async (req, res) => {
   try {
-    pm2.clearLogs(req.params.name);
-    res.json({ success: true });
+    const result = await pm2.clearLogs(req.params.name);
+    res.json({ success: true, ...result });
   } catch (e) {
-    logger.error('PM2', `删除日志 ${req.params.name} 失败`, e);
-    res.status(500).json({ error: e.message });
+    fail(res, e, `清空日志 ${req.params.name} 失败`);
   }
 });
 
 router.get('/processes/:name', async (req, res) => {
   try {
-    const proc = await pm2.describe(req.params.name);
-    res.json({
-      name: proc.name,
+    const name = req.params.name;
+    const proc = await pm2.describe(name);
+    const env = proc.pm2_env || {};
+    const record = registry.getApp(name);
+    const data = {
+      name,
+      pm_id: proc.pm_id,
       pid: proc.pid,
-      script: proc.pm2_env?.pm_exec_path || '',
-      args: proc.pm2_env?.args ? (Array.isArray(proc.pm2_env.args) ? proc.pm2_env.args.join(' ') : String(proc.pm2_env.args)) : '',
-      cwd: proc.pm2_env?.pm_cwd || '',
-      interpreter: proc.pm2_env?.exec_interpreter || '',
-      port: proc.pm2_env?.env?.PORT || '',
-      status: proc.pm2_env?.status || '',
-      restarts: proc.pm2_env?.restart_time || 0
-    });
+      status: env.status || '',
+      restarts: env.restart_time || 0,
+      execMode: env.exec_mode || 'fork',
+      instances: env.instances || 1,
+      managed: !!record,
+      type: record ? record.type : 'external',
+      // PM2 运行态字段
+      script: env.pm_exec_path || '',
+      args: registry.formatArgs(env.args),
+      cwd: env.pm_cwd || '',
+      interpreter: env.exec_interpreter || '',
+      port: (env.env && env.env.PORT) || ''
+    };
+    if (record) {
+      if (record.type === 'custom') {
+        data.script = record.script;
+        data.args = registry.formatArgs(record.args);
+        data.cwd = record.cwd;
+        data.interpreter = record.interpreter || '';
+        data.port = (record.env && record.env.PORT) || '';
+      } else {
+        data.port = record.port === null || record.port === undefined ? '' : record.port;
+        data.repo = record.repo || '';
+        data.branch = record.branch || '';
+        if (record.type === 'worker') data.entry = record.entry || '';
+        else data.command = record.command || '';
+      }
+    }
+    res.json(data);
   } catch (e) {
-    logger.error('PM2', `获取进程详情 ${req.params.name} 失败`, e);
-    res.status(500).json({ error: e.message });
+    fail(res, e, `获取进程详情 ${req.params.name} 失败`);
   }
 });
 
 router.put('/processes/:name', async (req, res) => {
   try {
-    const { script, args, cwd, interpreter, port, name: newName } = req.body;
-    await pm2.updateProcess(req.params.name, {
-      script, args, cwd, interpreter, port, name: newName
-    });
-    if (newName && newName !== req.params.name) {
-      try { gitworker.renameProject(req.params.name, newName); } catch (e) {
-        logger.warn('PM2', `同步重命名记录失败: ${e.message}`);
-      }
-    }
-    res.json({ success: true });
+    const payload = req.body && typeof req.body === 'object' ? req.body : {};
+    const result = await pm2.updateProcess(req.params.name, payload);
+    res.json(withWarning({ success: true, name: result.name }, result));
   } catch (e) {
-    logger.error('PM2', `更新进程 ${req.params.name} 失败`, e);
-    res.status(500).json({ error: e.message });
+    fail(res, e, `更新进程 ${req.params.name} 失败`);
   }
 });
 
 router.delete('/processes/:name', async (req, res) => {
   try {
     const name = req.params.name;
-    // 仅 Worker/通用项目部署记录存在时才清理代码目录与 workers.json；普通 PM2 进程只删进程
-    const isDeployed = gitworker.getProjects().some(p => p.name === name);
-    if (isDeployed) {
+    const record = registry.getApp(name);
+    // Git 部署项目要联动删除代码目录与部署记录；自定义/外部进程只删进程及其托管记录
+    if (record && record.type !== 'custom') {
       await gitworker.removeProject(name);
     } else {
       await pm2.removeProcess(name);
     }
     res.json({ success: true });
   } catch (e) {
-    logger.error('PM2', `删除进程 ${req.params.name} 失败`, e);
-    res.status(500).json({ error: e.message });
+    fail(res, e, `删除进程 ${req.params.name} 失败`);
   }
 });
 
+// 只读预览：由统一数据源生成的 PM2 启动配置，不再单独编辑 ecosystem.config.js
 router.get('/config', (req, res) => {
   try {
-    const content = pm2.getConfig();
-    res.json({ content });
+    res.json(pm2.getConfigPreview());
   } catch (e) {
-    logger.error('PM2', '获取配置失败', e);
-    res.status(500).json({ error: e.message });
+    fail(res, e, '生成配置预览失败');
   }
 });
 
-router.put('/config', async (req, res) => {
-  try {
-    const { content } = req.body;
-    if (content === undefined) {
-      return res.status(400).json({ error: '配置内容不能为空' });
-    }
-    const configPath = pm2.saveConfig(content);
-
-    // 保存后自动 reload 所有 PM2 进程；无进程时为空操作
-    let reloaded = [];
-    let reloadError = null;
-    try {
-      reloaded = await pm2.reloadAll();
-    } catch (e) {
-      reloadError = e.message;
-      logger.warn('PM2', `配置已保存，但自动 reload 失败: ${e.message}`);
-    }
-
-    res.json({ success: true, configPath, reloaded, reloadError });
-  } catch (e) {
-    logger.error('PM2', '保存配置失败', e);
-    res.status(500).json({ error: e.message });
-  }
+// 旧版直接写 ecosystem.config.js 的接口已移除，避免出现与统一数据源不一致的第二份配置
+router.put('/config', (req, res) => {
+  res.status(410).json({
+    error: '配置编辑已迁移到统一数据源 data/pm2-apps.json；请通过进程列表中的“编辑”或 Git 部署项目的操作修改，本接口不再接受写入'
+  });
 });
 
 module.exports = router;
