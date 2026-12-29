@@ -93,12 +93,12 @@
             name="files"
             :action="uploadUrl"
             :headers="uploadHeaders"
-            :data="{ path: drivePath }"
+            :data="uploadData"
             multiple
             :show-file-list="false"
             :on-success="handleDriveUploadSuccess"
             :on-error="handleDriveUploadError"
-            :before-upload="() => { uploading = true; return true; }"
+            :before-upload="handleBeforeUpload"
           >
             <el-icon class="upload-icon" :class="{ 'is-dragover': dragOver }"><Upload /></el-icon>
             <div class="upload-text">
@@ -404,6 +404,44 @@ const uploadHeaders = computed(() => {
   const token = localStorage.getItem('token')
   return token ? { Authorization: 'Bearer ' + token } : {}
 })
+
+// 同名文件确认覆盖：按文件 uid 记录用户是否选择覆盖，随上传表单一起提交
+const overwriteUids = new Set()
+let confirmQueue = Promise.resolve()
+
+function uploadData(file) {
+  const overwrite = overwriteUids.has(file.uid)
+  overwriteUids.delete(file.uid)
+  return { path: drivePath.value, overwrite: overwrite ? '1' : '0' }
+}
+
+function handleBeforeUpload(file) {
+  const exists = driveEntries.value.some(e => e.name === file.name)
+  if (!exists) {
+    uploading.value = true
+    return true
+  }
+  // 多选上传时逐个排队确认，避免同时弹出多个确认框
+  const task = confirmQueue.then(async () => {
+    try {
+      await ElMessageBox.confirm(
+        `当前目录已存在同名文件「${file.name}」，是否覆盖？`,
+        '覆盖确认',
+        { confirmButtonText: '覆盖', cancelButtonText: '取消', type: 'warning' }
+      )
+      return true
+    } catch {
+      return false
+    }
+  })
+  confirmQueue = task.then(() => {})
+  return task.then((ok) => {
+    if (!ok) return false
+    overwriteUids.add(file.uid)
+    uploading.value = true
+    return true
+  })
+}
 const breadcrumbSegs = computed(() => {
   if (drivePath.value === '/' || !drivePath.value) return []
   const parts = drivePath.value.split('/').filter(Boolean)
@@ -535,7 +573,8 @@ async function fetchDriveList() {
   }
 }
 
-function handleDriveUploadSuccess() {
+function handleDriveUploadSuccess(res, file) {
+  if (file) overwriteUids.delete(file.uid)
   uploading.value = false
   ElMessage.success('上传完成')
   fetchDriveList()
@@ -543,7 +582,8 @@ function handleDriveUploadSuccess() {
   setTimeout(() => fetchHistory(), 1500)
 }
 
-function handleDriveUploadError(e) {
+function handleDriveUploadError(e, file) {
+  if (file) overwriteUids.delete(file.uid)
   uploading.value = false
   ElMessage.error('上传失败: ' + (e?.message || e))
 }

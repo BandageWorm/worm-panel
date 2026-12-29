@@ -52,6 +52,32 @@ router.put('/:name', (req, res) => {
   }
 });
 
+router.post('/:name/rename', (req, res) => {
+  try {
+    const { name: newName } = req.body || {};
+    if (!newName || !String(newName).trim()) {
+      return res.status(400).json({ error: '新名称不能为空' });
+    }
+    const result = notes.rename(req.params.name, String(newName).trim());
+    sync.triggerBackup();
+    res.json(result);
+  } catch (e) {
+    logger.error('Notes', `重命名笔记 ${req.params.name} 失败`, e);
+    res.status(400).json({ error: e.message });
+  }
+});
+
+router.post('/:name/copy', (req, res) => {
+  try {
+    const result = notes.copy(req.params.name);
+    sync.triggerBackup();
+    res.json(result);
+  } catch (e) {
+    logger.error('Notes', `复制笔记 ${req.params.name} 失败`, e);
+    res.status(400).json({ error: e.message });
+  }
+});
+
 router.delete('/:name', (req, res) => {
   try {
     notes.del(req.params.name);

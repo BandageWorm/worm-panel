@@ -358,10 +358,16 @@ function getHistory() {
 
 // ── Public trigger (called from notes module) ──
 
+const TRIGGER_MIN_INTERVAL = 60 * 1000;
+let lastTriggerAt = 0;
+
 function triggerBackup() {
   const cfg = getCfg();
   const sync = cfg.sync || {};
   if (!sync.webdavUrl || syncInProgress) return;
+  const now = Date.now();
+  if (now - lastTriggerAt < TRIGGER_MIN_INTERVAL) return;
+  lastTriggerAt = now;
   backup().catch(err => logger.warn('Sync', '自动备份失败: ' + err.message));
 }
 

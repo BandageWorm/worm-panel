@@ -41,10 +41,20 @@ const storage = multer.diskStorage({
       return cb(e);
     }
     const dest = resolveSafePath(bodyDrivePath(req));
-    if (dest && fs.existsSync(path.join(dest, name))) {
-      const ext = path.extname(name);
-      const base = path.basename(name, ext);
-      name = `${base}_${Date.now()}${ext}`;
+    if (dest) {
+      const target = path.join(dest, name);
+      if (fs.existsSync(target)) {
+        const rawOverwrite = req.body && req.body.overwrite;
+        const overwriteVal = Array.isArray(rawOverwrite) ? rawOverwrite[0] : rawOverwrite;
+        const overwrite = overwriteVal === '1' || overwriteVal === 'true' || overwriteVal === true;
+        if (!overwrite) {
+          const ext = path.extname(name);
+          const base = path.basename(name, ext);
+          name = `${base}_${Date.now()}${ext}`;
+        } else if (fs.statSync(target).isDirectory()) {
+          return cb(new Error('已存在同名文件夹，无法覆盖'));
+        }
+      }
     }
     cb(null, name);
   }

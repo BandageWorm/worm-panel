@@ -64,6 +64,56 @@ function update(name, content) {
   return { name: path.basename(filePath) };
 }
 
+function validateName(name) {
+  if (typeof name !== 'string' || !name.trim()) {
+    throw new Error('笔记名称不能为空');
+  }
+  if (/\.\.|\/|\\/.test(name)) {
+    throw new Error('非法的文件名');
+  }
+}
+
+function ensureMd(name) {
+  return /\.md$/i.test(name) ? name : name + '.md';
+}
+
+function rename(oldName, newName) {
+  const from = resolvePath(oldName);
+  if (!fs.existsSync(from)) {
+    throw new Error('笔记不存在');
+  }
+  validateName(newName);
+  const to = resolvePath(ensureMd(newName.trim()));
+  if (to === from) {
+    throw new Error('新名称与原名相同');
+  }
+  if (fs.existsSync(to)) {
+    throw new Error('目标笔记已存在');
+  }
+  fs.renameSync(from, to);
+  return { name: path.basename(to) };
+}
+
+function copy(name) {
+  const from = resolvePath(name);
+  if (!fs.existsSync(from)) {
+    throw new Error('笔记不存在');
+  }
+  const base = path.basename(from).replace(/\.md$/i, '');
+  let target = `${base} 副本.md`;
+  let index = 2;
+  while (fs.existsSync(resolvePath(target))) {
+    if (index > 999) {
+      throw new Error('副本数量已达上限');
+    }
+    target = `${base} 副本 ${index}.md`;
+    index++;
+  }
+  const to = resolvePath(target);
+  fs.copyFileSync(from, to);
+  return { name: path.basename(to) };
+}
+
 function del(name) {
   const filePath = resolvePath(name);
   if (!fs.existsSync(filePath)) {
@@ -72,4 +122,4 @@ function del(name) {
   fs.unlinkSync(filePath);
 }
 
-module.exports = { list, get, create, update, del };
+module.exports = { list, get, create, update, del, rename, copy };
